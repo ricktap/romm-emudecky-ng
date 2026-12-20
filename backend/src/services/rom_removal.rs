@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 use crate::domain::errors::{failure, reason};
 use crate::domain::pc_install::{is_game_dir, is_pc_native, prefix_dir};
 use crate::domain::rom_install::RomInstall;
-use crate::services::ports::{DownloadFiles, EmuDeckPaths, LibraryRepo};
+use crate::domain::pc_controller::layout_key;
+use crate::services::ports::{ControllerLayouts, DownloadFiles, EmuDeckPaths, LibraryRepo};
 use crate::util::path_safety::is_safe_rom_path;
 
 /// Everything [`RomRemovalService`] depends on.
@@ -20,12 +21,14 @@ pub struct RomRemovalServiceConfig {
     pub library: Arc<dyn LibraryRepo>,
     pub files: Arc<dyn DownloadFiles>,
     pub paths: Arc<dyn EmuDeckPaths>,
+    pub layouts: Arc<dyn ControllerLayouts>,
 }
 
 pub struct RomRemovalService {
     library: Arc<dyn LibraryRepo>,
     files: Arc<dyn DownloadFiles>,
     paths: Arc<dyn EmuDeckPaths>,
+    layouts: Arc<dyn ControllerLayouts>,
 }
 
 impl RomRemovalService {
@@ -34,6 +37,7 @@ impl RomRemovalService {
             library: config.library,
             files: config.files,
             paths: config.paths,
+            layouts: config.layouts,
         }
     }
 
@@ -77,6 +81,12 @@ impl RomRemovalService {
         if let Some(prefix) = prefix_dir(dir) {
             self.files.remove_tree(&prefix).await?;
         }
+        // The tile's controller layout goes with it (a failure here must not undo the uninstall).
+        if let Ok(Some(rom)) = self.library.rom(install.rom_id).await
+            && let Err(e) = self.layouts.remove(&layout_key(&rom.name))
+        {
+            tracing::warn!("Could not remove the controller layout of {:?}: {e}", rom.name);
+        }
         Ok(())
     }
 
@@ -116,6 +126,7 @@ mod tests {
                 roms: env.roms_s(),
                 bios: String::new(),
             }),
+            layouts: Arc::new(crate::services::testing::FakeLayouts::default()),
         })
     }
 

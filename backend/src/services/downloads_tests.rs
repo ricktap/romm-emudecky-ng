@@ -886,6 +886,7 @@ async fn progress_is_throttled_but_the_final_tick_always_emits() {
                 roms: String::new(),
                 bios: String::new(),
             }),
+            layouts: env.layouts.clone(),
         })),
         events: env.events.clone(),
         clock,

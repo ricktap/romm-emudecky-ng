@@ -17,6 +17,17 @@ export interface EmuDeckHealthInfo {
   missing?: number;
 }
 
+/** What a new PC tile needs from the Steam client (`finish_pc_install`). */
+export interface PcFinishInfo {
+  success: boolean;
+  pc: boolean;
+  app_id?: number | null;
+  /** Collection the tile is added to. */
+  collection?: string;
+  /** The mouse-pad layout written for the tile, `null` when there is no template or Steam folder. */
+  layout?: { key: string; config_url: string } | null;
+}
+
 /** One drive PC games can be installed on. */
 export interface PcInstallDrive {
   path: string;

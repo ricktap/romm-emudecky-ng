@@ -20,6 +20,7 @@ import type { EmuDeckHealthInfo, FirmwareStatus, KeyEmulatorState, KeyState, Pla
 import { RmButton, RmCard, RmChoice, RmRow, RmStyles, RmToggle, RmValueRow } from "./rm";
 import { formatBytes } from "../utils/formatters";
 import { detach } from "../utils/detach";
+import { PcGamesCard } from "./PcGamesCard";
 
 const KEY_STATE_LABEL: Record<KeyState, string> = {
   matches: "matches RomM",
@@ -323,6 +324,8 @@ export const SystemPage: FC<SystemPageProps> = () => {
       </table>
 
       {note && <div className="rm-muted" style={{ marginTop: 14 }} data-testid="systems-note">{note}</div>}
+
+      <PcGamesCard />
 
       {status && keys.length > 0 && (
         <div style={{ marginTop: 18, maxWidth: 640 }}>

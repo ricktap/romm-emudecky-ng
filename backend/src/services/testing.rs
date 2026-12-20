@@ -670,6 +670,28 @@ impl EmulatorLocator for FakeLocator {
     }
 }
 
+/// Records the controller layouts asked for; `template` decides whether one can be written.
+#[derive(Default)]
+pub struct FakeLayouts {
+    pub template: Mutex<bool>,
+    pub installed: Mutex<Vec<String>>,
+    pub removed: Mutex<Vec<String>>,
+}
+
+impl crate::services::ports::ControllerLayouts for FakeLayouts {
+    fn install(&self, key: &str) -> std::io::Result<Option<String>> {
+        if !*self.template.lock().unwrap() {
+            return Ok(None);
+        }
+        self.installed.lock().unwrap().push(key.to_string());
+        Ok(Some(crate::domain::pc_controller::config_url(key)))
+    }
+    fn remove(&self, key: &str) -> std::io::Result<()> {
+        self.removed.lock().unwrap().push(key.to_string());
+        Ok(())
+    }
+}
+
 /// An empty mount table.
 pub struct NoMounts;
 
@@ -697,6 +719,7 @@ pub struct DownloadEnv {
     pub svc: Arc<DownloadService>,
     pub pc_install: Arc<crate::services::pc_install::PcInstallService>,
     pub kv: Arc<FakeKv>,
+    pub layouts: Arc<FakeLayouts>,
     pub adoption: Arc<InstallAdoptionService>,
     pub clock: Arc<FakeClock>,
     /// What EmuDeck's health reads as; flip it to simulate an ejected SD card.
@@ -745,10 +768,12 @@ impl DownloadEnv {
             settings: settings.clone(),
             proton: locator.clone(),
         }));
+        let layouts = Arc::new(FakeLayouts::default());
         let removal = Arc::new(RomRemovalService::new(RomRemovalServiceConfig {
             library: library.clone(),
             files: files.clone(),
             paths: paths.clone(),
+            layouts: layouts.clone(),
         }));
         let firmware_jobs = Arc::new(FakeFirmwareJobs::default());
         let kv = Arc::new(FakeKv::default());
@@ -805,6 +830,7 @@ impl DownloadEnv {
             svc,
             pc_install,
             kv,
+            layouts,
             adoption,
             clock,
             health,

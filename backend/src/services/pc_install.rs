@@ -104,7 +104,7 @@ impl PcInstallService {
     pub async fn resolve_root(&self) -> Result<String, Value> {
         let chosen = match self.chosen().await {
             Ok(Some(chosen)) => chosen,
-            Ok(None) => return Err(failure(NO_DRIVE_CHOSEN, "Choose a drive for PC games in the settings first")),
+            Ok(None) => return Err(failure(NO_DRIVE_CHOSEN, "Choose a drive for PC games first (Systems tab, PC games)")),
             Err(e) => return Err(unknown_failure(&e)),
         };
         match self.drives().await.into_iter().find(|d| d.mount_point == chosen) {

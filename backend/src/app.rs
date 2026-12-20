@@ -61,6 +61,7 @@ pub const PORTED_CALLABLES: &[&str] = &[
     "get_download_queue",
     "accept_emudeck_storage_path",
     "get_emudeck_health",
+    "finish_pc_install",
     "get_pc_install_drives",
     "set_pc_install_drive",
     "get_app_id_rom_id_map",
@@ -177,6 +178,8 @@ pub struct Backend {
     pub emudeck_location: Arc<crate::services::emudeck_location::EmuDeckLocationService>,
     /// Which drive PC games install to.
     pub pc_install: Arc<crate::services::pc_install::PcInstallService>,
+    /// What a new PC tile needs from Steam (collection, controller layout).
+    pub pc_finish: Arc<crate::services::pc_finish::PcFinishService>,
     pub library: Arc<LibraryService>,
     pub sync: Arc<crate::services::sync_orchestrator::SyncOrchestrator>,
     pub shortcuts: Arc<crate::services::shortcut_removal::ShortcutRemovalService>,
@@ -260,10 +263,12 @@ impl Backend {
             settings: settings.clone(),
             proton: Arc::new(HomeEmulatorLocator::new(&env.user_home)),
         }));
+        let layouts = Arc::new(crate::adapters::controller_layouts::SteamControllerLayouts::new(&env.user_home, &env.plugin_dir));
         let removal = Arc::new(RomRemovalService::new(RomRemovalServiceConfig {
             library: library.clone(),
             files: files.clone(),
             paths: paths.clone(),
+            layouts: layouts.clone(),
         }));
         let firmware = crate::services::firmware::FirmwareService::new(crate::services::firmware::FirmwareServiceConfig {
             romm: romm_api.clone(),
@@ -309,6 +314,11 @@ impl Backend {
                 files: files.clone(),
             },
         );
+        let pc_finish = crate::services::pc_finish::PcFinishService::new(crate::services::pc_finish::PcFinishConfig {
+            library: library.clone(),
+            kv: kv_config.clone(),
+            layouts: layouts.clone(),
+        });
         let adoption = InstallAdoptionService::new(InstallAdoptionServiceConfig {
             romm: romm_api.clone(),
             files,
@@ -414,6 +424,7 @@ impl Backend {
             downloads,
             emudeck_location,
             pc_install,
+            pc_finish,
             library: library_service,
             sync,
             shortcuts,
@@ -440,6 +451,7 @@ impl Backend {
         let d = self.downloads.clone();
         let loc = self.emudeck_location.clone();
         let pc = self.pc_install.clone();
+        let fin = self.pc_finish.clone();
         let l = self.library.clone();
         let sync = self.sync.clone();
         let shortcuts = self.shortcuts.clone();
@@ -587,6 +599,10 @@ impl Backend {
                 Ok(d.move_to_front(JobKey { kind, id }).await)
             }),
             "get_emudeck_health" => bind(name, 0, 0, loc, |l, _| async move { Ok(l.status().await) }),
+            "finish_pc_install" => bind(name, 1, 1, fin, |f, a| async move {
+                let id = rom_id_arg(&a[0])?;
+                Ok(f.finish(id).await)
+            }),
             "get_pc_install_drives" => bind(name, 0, 0, pc, |p, _| async move { Ok(p.status().await) }),
             "set_pc_install_drive" => bind(name, 1, 1, pc, |p, a| async move {
                 let path = a[0].as_str().ok_or_else(|| "path must be a string".to_string())?;
@@ -866,7 +882,7 @@ mod tests {
     #[test]
     fn surface_matches_python_backend_size_and_includes_ported() {
         let names = callable_names();
-        assert_eq!(names.len(), 119);
+        assert_eq!(names.len(), 120);
         let mut dedup = names.clone();
         dedup.dedup();
         assert_eq!(dedup.len(), names.len());

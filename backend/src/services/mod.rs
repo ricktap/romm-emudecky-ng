@@ -4,6 +4,7 @@ pub mod adoption;
 pub mod connection;
 pub mod downloads;
 pub mod emudeck_location;
+pub mod pc_finish;
 pub mod pc_install;
 #[cfg(test)]
 mod emudeck_location_tests;

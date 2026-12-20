@@ -7,6 +7,7 @@ pub mod download_job;
 pub mod archive_format;
 pub mod emudeck_health;
 pub mod pc_install;
+pub mod pc_controller;
 pub mod pc_launcher;
 pub mod emulator_table;
 pub mod errors;

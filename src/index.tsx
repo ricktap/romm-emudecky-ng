@@ -39,6 +39,7 @@ import { resetSyncDelta, recordSyncRemoved, getSyncDelta } from "./utils/syncDel
 import { setVersionError, setServerRetryProgress } from "./utils/connectionState";
 import { initSessionManager, destroySessionManager } from "./utils/sessionManager";
 import { detach } from "./utils/detach";
+import { finishPcGame } from "./utils/pcGames";
 import type {
   SyncProgress,
   DownloadProgressEvent,
@@ -474,6 +475,8 @@ export default definePlugin(() => {
               if (!ok) {
                 logError(`download_complete: failed to confirm launch options for rom ${data.rom_id} (appId ${appId})`);
               }
+              // A PC game also goes into its collection and gets the mouse-pad layout (no-op for other games).
+              await finishPcGame(data.rom_id as number, appId);
             } catch (e) {
               logError(`download_complete: failed to set launch options for rom ${data.rom_id}: ${e}`);
             }

@@ -86,6 +86,7 @@ fn removal(env: &DownloadEnv) -> crate::services::rom_removal::RomRemovalService
         library: env.library.clone(),
         files: env.files.clone(),
         paths: std::sync::Arc::new(crate::services::testing::FixedPaths { roms: env.roms_s(), bios: String::new() }),
+        layouts: env.layouts.clone(),
     })
 }
 
@@ -237,4 +238,44 @@ async fn uninstall_removes_the_game_and_its_prefix_but_never_a_folder_outside_ga
     assert!(!Path::new(&dir).exists());
     assert!(!Path::new(&format!("{}/.prefixes/ProjectPossible", games(&env))).exists());
     assert!(Path::new(&games(&env)).is_dir(), "Games itself stays");
+}
+
+fn finisher(env: &DownloadEnv) -> std::sync::Arc<crate::services::pc_finish::PcFinishService> {
+    crate::services::pc_finish::PcFinishService::new(crate::services::pc_finish::PcFinishConfig {
+        library: env.library.clone(),
+        kv: env.kv.clone(),
+        layouts: env.layouts.clone(),
+    })
+}
+
+#[tokio::test]
+async fn a_finished_pc_install_gets_a_layout_a_collection_and_loses_both_on_uninstall() {
+    let env = env_with("Project: Possible", "pp.zip", renpy_zip()).await;
+    *env.layouts.template.lock().unwrap() = true;
+    env.sql("UPDATE roms SET name = 'Project: Possible' WHERE rom_id = 31").await;
+    env.svc.start_download(ROM).await;
+    env.wait_status(ROM, "completed").await;
+    let done = finisher(&env).finish(ROM).await;
+    assert_eq!(done["pc"], true);
+    assert_eq!(done["app_id"], 777);
+    assert_eq!(done["collection"], "itch");
+    assert_eq!(done["layout"]["key"], "project possible");
+    assert_eq!(done["layout"]["config_url"], "usercloud://project possible/controller_neptune");
+    env.kv.insert("pc_collection_name", "PC");
+    assert_eq!(finisher(&env).finish(ROM).await["collection"], "PC");
+    removal(&env).remove_rom(ROM).await;
+    assert_eq!(*env.layouts.removed.lock().unwrap(), ["project possible"]);
+}
+
+#[tokio::test]
+async fn finishing_is_a_no_op_for_other_systems_and_tolerates_a_missing_template() {
+    let env = DownloadEnv::new().await;
+    env.seed_rom(5, "switch", "a.nsp", None, None).await;
+    assert_eq!(finisher(&env).finish(5).await["pc"], false);
+    assert_eq!(finisher(&env).finish(404).await["pc"], false);
+    let env = env_with("Project: Possible", "pp.zip", renpy_zip()).await;
+    env.svc.start_download(ROM).await;
+    env.wait_status(ROM, "completed").await;
+    let done = finisher(&env).finish(ROM).await;
+    assert_eq!((done["pc"].clone(), done["layout"].clone()), (true.into(), Value::Null));
 }

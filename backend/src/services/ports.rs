@@ -393,6 +393,14 @@ pub trait EmulatorLocator: Send + Sync {
     fn is_executable(&self, path: &str) -> bool;
 }
 
+/// Steam Input layout files of PC game tiles.
+pub trait ControllerLayouts: Send + Sync {
+    /// Write the layout for `key`; its `usercloud://` URL, or `None` when there is no template or Steam folder.
+    fn install(&self, key: &str) -> std::io::Result<Option<String>>;
+    /// Remove the layout folder of `key` (never the template).
+    fn remove(&self, key: &str) -> std::io::Result<()>;
+}
+
 /// Where Proton and Steam are, for starting Windows PC games.
 pub trait ProtonLocator: Send + Sync {
     /// `(proton script, Steam root)` of the best installed Proton, `None` when there is none.

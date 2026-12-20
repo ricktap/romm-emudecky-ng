@@ -24,6 +24,7 @@
   "evaluate_launch",
   "fetch_cover_base64",
   "finalize_game_session",
+  "finish_pc_install",
   "frontend_log",
   "get_all_metadata_cache",
   "get_all_playtime",

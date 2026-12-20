@@ -16,6 +16,7 @@ import type {
   FirmwareStatus,
   EmuDeckHealthInfo,
   PcInstallDrives,
+  PcFinishInfo,
   DownloadKind,
   FirmwareDownloadResult,
   CoreInfo,
@@ -123,6 +124,8 @@ export const acceptEmudeckStoragePath = callable<[], BackendResult>("accept_emud
 export const getPcInstallDrives = callable<[], PcInstallDrives>("get_pc_install_drives");
 /** Choose the drive for PC games by its mount point; an empty string forgets the choice. */
 export const setPcInstallDrive = callable<[string], BackendResult>("set_pc_install_drive");
+/** Prepare the Steam-side extras of a freshly installed PC game (layout file, collection name). */
+export const finishPcInstall = callable<[number], PcFinishInfo>("finish_pc_install");
 export const getDownloadQueue = callable<[], { downloads: DownloadItem[] }>("get_download_queue");
 export const getInstalledRom = callable<[number], InstalledRom | null>("get_installed_rom");
 export const evaluateLaunch = callable<[number], LaunchVerdict>("evaluate_launch");
