@@ -16,3 +16,21 @@ export interface EmuDeckHealthInfo {
   installed?: number;
   missing?: number;
 }
+
+/** One drive PC games can be installed on. */
+export interface PcInstallDrive {
+  path: string;
+  label: string;
+  kind: "internal" | "external";
+  free_bytes: number | null;
+  install_root: string;
+}
+
+export interface PcInstallDrives {
+  success: boolean;
+  drives: PcInstallDrive[];
+  /** Mount point of the chosen drive, `null` until one is chosen. */
+  selected: string | null;
+  /** False when the chosen drive is not mounted right now (installs are refused, never redirected). */
+  selected_available: boolean;
+}

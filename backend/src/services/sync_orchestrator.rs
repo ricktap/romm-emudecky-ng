@@ -105,7 +105,7 @@ impl SyncOrchestrator {
         let candidates=if adopt{self.config.adoption.plan_adoptions(raw).await}else{vec![]};
         for c in &candidates{installed.entry(c.rom_id).or_insert(c.bake_path.clone());}
         let mut invocations=BTreeMap::new();
-        for rom in raw.iter(){if let Some(id)=rom["id"].as_i64(){if installed.contains_key(&id){let emulator=self.config.launch.active_emulator_for_rom(id,rom["platform_slug"].as_str()).await;let resolved=self.config.launch.resolve_launch(emulator.as_ref());if resolved.status=="ok"{invocations.insert(id,resolved.launch_options);}}}}
+        for rom in raw.iter(){if let Some(id)=rom["id"].as_i64(){if installed.contains_key(&id){let emulator=self.config.launch.active_emulator_for_rom(id,rom["platform_slug"].as_str()).await;let resolved=match self.config.library.install(id).await?{Some(install)=>self.config.launch.resolve_for_install(&install,emulator.as_ref()),None=>self.config.launch.resolve_launch(emulator.as_ref())};if resolved.status=="ok"{invocations.insert(id,resolved.launch_options);}}}}
         let built=build_shortcuts_data(raw,&self.config.plugin_dir,&installed,&invocations).map_err(anyhow::Error::msg)?;
         // The caller sets completeness: collection units must not rebind unseen siblings.
         Ok((built,installed.keys().map(|id|json!(id)).collect(),candidates))

@@ -61,6 +61,8 @@ pub const PORTED_CALLABLES: &[&str] = &[
     "get_download_queue",
     "accept_emudeck_storage_path",
     "get_emudeck_health",
+    "get_pc_install_drives",
+    "set_pc_install_drive",
     "get_app_id_rom_id_map",
     "get_library_overview",
     "get_collections",
@@ -173,6 +175,8 @@ pub struct Backend {
     pub downloads: Arc<DownloadService>,
     /// Where EmuDeck keeps its files, and whether that moved.
     pub emudeck_location: Arc<crate::services::emudeck_location::EmuDeckLocationService>,
+    /// Which drive PC games install to.
+    pub pc_install: Arc<crate::services::pc_install::PcInstallService>,
     pub library: Arc<LibraryService>,
     pub sync: Arc<crate::services::sync_orchestrator::SyncOrchestrator>,
     pub shortcuts: Arc<crate::services::shortcut_removal::ShortcutRemovalService>,
@@ -254,6 +258,7 @@ impl Backend {
             systems: systems.clone(),
             files: files.clone(),
             settings: settings.clone(),
+            proton: Arc::new(HomeEmulatorLocator::new(&env.user_home)),
         }));
         let removal = Arc::new(RomRemovalService::new(RomRemovalServiceConfig {
             library: library.clone(),
@@ -273,6 +278,13 @@ impl Backend {
         let launch_choices = Arc::new(crate::services::launch_choices::LaunchChoicesService::new(
             crate::services::launch_choices::LaunchChoicesServiceConfig { preferences: library.clone(), launch: launch.clone(), settings: settings.clone(), persister: persister.clone() }
         ));
+        let pc_install = crate::services::pc_install::PcInstallService::new(crate::services::pc_install::PcInstallConfig {
+            mounts: Arc::new(crate::adapters::proc_mounts::ProcMounts),
+            kv: kv_config.clone(),
+            files: files.clone(),
+            home: env.user_home.to_string_lossy().into_owned(),
+            external_roots: crate::domain::pc_install::EXTERNAL_ROOTS.iter().map(|r| (*r).to_string()).collect(),
+        });
         let downloads = DownloadService::new(DownloadServiceConfig {
             romm: romm_api.clone(),
             files: files.clone(),
@@ -286,6 +298,7 @@ impl Backend {
             clock: clock.clone(),
             firmware_api: romm_api.clone(),
             firmware_jobs: firmware.clone(),
+            pc_install: pc_install.clone(),
         });
         let active = downloads.clone();
         let emudeck_location = crate::services::emudeck_location::EmuDeckLocationService::new(
@@ -400,6 +413,7 @@ impl Backend {
             steamgrid,
             downloads,
             emudeck_location,
+            pc_install,
             library: library_service,
             sync,
             shortcuts,
@@ -425,6 +439,7 @@ impl Backend {
         let c = self.connection_service.clone();
         let d = self.downloads.clone();
         let loc = self.emudeck_location.clone();
+        let pc = self.pc_install.clone();
         let l = self.library.clone();
         let sync = self.sync.clone();
         let shortcuts = self.shortcuts.clone();
@@ -572,6 +587,11 @@ impl Backend {
                 Ok(d.move_to_front(JobKey { kind, id }).await)
             }),
             "get_emudeck_health" => bind(name, 0, 0, loc, |l, _| async move { Ok(l.status().await) }),
+            "get_pc_install_drives" => bind(name, 0, 0, pc, |p, _| async move { Ok(p.status().await) }),
+            "set_pc_install_drive" => bind(name, 1, 1, pc, |p, a| async move {
+                let path = a[0].as_str().ok_or_else(|| "path must be a string".to_string())?;
+                Ok(p.select(path).await)
+            }),
             "accept_emudeck_storage_path" => bind(name, 0, 0, loc, |l, _| async move { Ok(l.accept().await) }),
             "get_download_queue" => bind(name, 0, 0, d, |d, _| async move { Ok(d.get_download_queue()) }),
             "get_installed_rom" => bind(name, 1, 1, d, |d, a| async move {
@@ -846,7 +866,7 @@ mod tests {
     #[test]
     fn surface_matches_python_backend_size_and_includes_ported() {
         let names = callable_names();
-        assert_eq!(names.len(), 117);
+        assert_eq!(names.len(), 119);
         let mut dedup = names.clone();
         dedup.dedup();
         assert_eq!(dedup.len(), names.len());

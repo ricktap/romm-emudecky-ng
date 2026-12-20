@@ -4,8 +4,13 @@ pub mod adoption;
 pub mod connection;
 pub mod downloads;
 pub mod emudeck_location;
+pub mod pc_install;
 #[cfg(test)]
 mod emudeck_location_tests;
+#[cfg(test)]
+mod pc_install_tests;
+#[cfg(test)]
+mod downloads_pc_tests;
 pub mod firmware;
 pub mod saves;
 pub mod launch;

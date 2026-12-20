@@ -14,7 +14,11 @@ use crate::domain::disc_selection::{Disc, enumerate_size_ranked, resolve_size_ra
 use crate::domain::emulator_table::{EmulatorInvocation, EmulatorOption, StaleLayer, TABLE_KIND, resolve_by_precedence, table_options};
 use crate::domain::launch::{LaunchResolution, build_launch_options, resolve_invocation};
 use crate::domain::rom_install::RomInstall;
-use crate::services::ports::{DownloadFiles, EmulatorLocator, LaunchSnapshot, LibraryRepo, RomRow, SettingsStore, SystemResolver};
+use crate::domain::pc_install::{is_pc_native, prefix_dir};
+use crate::domain::pc_launcher::{is_windows_launcher, native_prefix, proton_prefix};
+use crate::services::ports::{
+    DownloadFiles, EmulatorLocator, LaunchSnapshot, LibraryRepo, ProtonLocator, RomRow, SettingsStore, SystemResolver,
+};
 use crate::util::path_safety::basename;
 
 /// Everything [`LaunchService`] depends on.
@@ -24,6 +28,7 @@ pub struct LaunchServiceConfig {
     pub systems: Arc<dyn SystemResolver>,
     pub files: Arc<dyn DownloadFiles>,
     pub settings: SettingsStore,
+    pub proton: Arc<dyn ProtonLocator>,
 }
 
 pub struct LaunchService {
@@ -32,6 +37,7 @@ pub struct LaunchService {
     systems: Arc<dyn SystemResolver>,
     files: Arc<dyn DownloadFiles>,
     settings: SettingsStore,
+    proton: Arc<dyn ProtonLocator>,
 }
 
 impl LaunchService {
@@ -42,6 +48,7 @@ impl LaunchService {
             systems: config.systems,
             files: config.files,
             settings: config.settings,
+            proton: config.proton,
         }
     }
 
@@ -142,6 +149,48 @@ impl LaunchService {
         resolve_invocation(emulator)
     }
 
+    /// The launch-command prefix of an installed PC game (ADR-0024): no emulator, the game starts from its own
+    /// folder. A Windows `.exe` goes through Proton with a prefix next to the game; no Proton is `launcher_missing`.
+    pub fn pc_resolution(&self, install: &RomInstall) -> LaunchResolution {
+        let launcher = install.file_path.as_str();
+        let work_dir = launcher.rfind('/').map_or("", |i| &launcher[..i]);
+        if !is_windows_launcher(launcher) {
+            return LaunchResolution {
+                status: crate::domain::launch::RESOLUTION_OK,
+                launch_options: native_prefix(work_dir),
+                launcher_path: launcher.into(),
+                reason: String::new(),
+            };
+        }
+        let Some((proton, steam_root)) = self.proton.proton() else {
+            return LaunchResolution::launcher_missing("Proton");
+        };
+        let game_dir = install.rom_dir.as_deref().unwrap_or(work_dir);
+        let Some(compat_data) = prefix_dir(game_dir) else {
+            return LaunchResolution::needs_setup("no_game_folder");
+        };
+        LaunchResolution {
+            status: crate::domain::launch::RESOLUTION_OK,
+            launch_options: proton_prefix(work_dir, &compat_data, &steam_root, &proton),
+            launcher_path: proton,
+            reason: String::new(),
+        }
+    }
+
+    /// Like [`Self::resolve_launch`], but a PC game ignores emulators altogether.
+    pub fn resolve_for_install(&self, install: &RomInstall, emulator: Option<&EmulatorInvocation>) -> LaunchResolution {
+        if is_pc_native(&install.system) { self.pc_resolution(install) } else { self.resolve_launch(emulator) }
+    }
+
+    /// Like [`Self::launch_options`] for a recorded install.
+    pub fn launch_options_for_install(&self, install: &RomInstall, emulator: Option<&EmulatorInvocation>, bake_path: &str) -> String {
+        let resolution = self.resolve_for_install(install, emulator);
+        if resolution.status != crate::domain::launch::RESOLUTION_OK {
+            return String::new();
+        }
+        build_launch_options(&resolution.launch_options, bake_path)
+    }
+
     /// The full `launch_options` for `emulator` launching `bake_path`.
     pub fn launch_options(&self, emulator: Option<&EmulatorInvocation>, bake_path: &str) -> String {
         let resolution = self.resolve_launch(emulator);
@@ -165,7 +214,7 @@ impl LaunchService {
         let app_id = snapshot.rom.shortcut_app_id?;
         let emulator = self.active_emulator_for_row(&snapshot.rom);
         let bake = self.resolve_bake_path(install, snapshot.rom.selected_disc.as_deref()).await;
-        Some(json!({"app_id": app_id, "launch_options": self.launch_options(emulator.as_ref(), &bake)}))
+        Some(json!({"app_id": app_id, "launch_options": self.launch_options_for_install(install, emulator.as_ref(), &bake)}))
     }
 }
 

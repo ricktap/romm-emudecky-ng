@@ -10,6 +10,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::domain::errors::{failure, reason};
+use crate::domain::pc_install::{is_game_dir, is_pc_native, prefix_dir};
 use crate::domain::rom_install::RomInstall;
 use crate::services::ports::{DownloadFiles, EmuDeckPaths, LibraryRepo};
 use crate::util::path_safety::is_safe_rom_path;
@@ -37,6 +38,9 @@ impl RomRemovalService {
     }
 
     async fn delete_rom_files(&self, install: &RomInstall) -> std::io::Result<()> {
+        if is_pc_native(&install.system) {
+            return self.delete_pc_game(install).await;
+        }
         let roms_base = self.paths.roms_path();
         if let Some(dir) = install.rom_dir.as_deref()
             && is_safe_rom_path(dir, &roms_base)
@@ -59,6 +63,21 @@ impl RomRemovalService {
         } else {
             Ok(())
         }
+    }
+
+    /// A PC game lives outside EmuDeck's roms root, so the containment rule is the game-folder rule instead: only a
+    /// direct child of a `Games` folder goes, together with its Proton prefix. The ROM itself on the server is never
+    /// touched.
+    async fn delete_pc_game(&self, install: &RomInstall) -> std::io::Result<()> {
+        let Some(dir) = install.rom_dir.as_deref().filter(|d| is_game_dir(d)) else {
+            tracing::error!("Refusing to delete PC game files outside a Games folder: {:?}", install.rom_dir);
+            return Ok(());
+        };
+        self.files.remove_tree(dir).await?;
+        if let Some(prefix) = prefix_dir(dir) {
+            self.files.remove_tree(&prefix).await?;
+        }
+        Ok(())
     }
 
     /// Delete one installed ROM's files, then its install record.

@@ -866,6 +866,7 @@ async fn progress_is_throttled_but_the_final_tick_always_emits() {
         restart: false,
         key: JobKey::rom(ROM),
         firmware: None,
+        pc: None,
     };
     let svc = DownloadService::new(DownloadServiceConfig {
         romm: env.romm.clone(),
@@ -890,6 +891,7 @@ async fn progress_is_throttled_but_the_final_tick_always_emits() {
         clock,
         firmware_api: env.romm.clone(),
         firmware_jobs: env.firmware_jobs.clone(),
+        pc_install: env.pc_install.clone(),
     });
     let mut hook = svc.progress_hook(&plan);
     hook(1, 10); // no entry yet: nothing

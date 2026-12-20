@@ -15,6 +15,7 @@ import type {
   RegistryPlatform,
   FirmwareStatus,
   EmuDeckHealthInfo,
+  PcInstallDrives,
   DownloadKind,
   FirmwareDownloadResult,
   CoreInfo,
@@ -118,6 +119,10 @@ export const moveToFront = callable<[number, DownloadKind?], BackendResult>("mov
 export const getEmudeckHealth = callable<[], EmuDeckHealthInfo>("get_emudeck_health");
 /** Accept the current EmuDeck storage location as the new normal (nothing is moved). */
 export const acceptEmudeckStoragePath = callable<[], BackendResult>("accept_emudeck_storage_path");
+/** Drives PC games can be installed on, with the chosen one (empty `selected` = none chosen yet). */
+export const getPcInstallDrives = callable<[], PcInstallDrives>("get_pc_install_drives");
+/** Choose the drive for PC games by its mount point; an empty string forgets the choice. */
+export const setPcInstallDrive = callable<[string], BackendResult>("set_pc_install_drive");
 export const getDownloadQueue = callable<[], { downloads: DownloadItem[] }>("get_download_queue");
 export const getInstalledRom = callable<[number], InstalledRom | null>("get_installed_rom");
 export const evaluateLaunch = callable<[number], LaunchVerdict>("evaluate_launch");

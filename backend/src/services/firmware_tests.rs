@@ -108,6 +108,7 @@ fn env(installed: &[&str]) -> Env {
     let locator = Arc::new(FakeLocator {
         installed: Mutex::new(installed.iter().map(|id| ((*id).to_string(), format!("/apps/{id}"))).collect::<HashMap<_, _>>()),
         missing: Mutex::default(),
+        proton: Mutex::default(),
     });
     let home = format!("{}/home", dir.path().display());
     let bios = format!("{}/Emulation/bios", dir.path().display());
