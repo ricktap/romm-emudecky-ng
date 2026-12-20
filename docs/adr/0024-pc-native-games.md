@@ -25,8 +25,40 @@ existing durable queue, unpacked into a folder and started from a Steam shortcut
    `no_install_drive` / `install_drive_missing`. There is no fallback to another drive, so an ejected SD card never turns
    into files on internal storage. This replaces the brief's "always the SD card": on a Steam Deck the user picks the card,
    on a PC any drive works.
-4. **Everything else follows the brief** and is delivered in separate steps: queue path and extraction, launcher
-   detection, shortcut and controller layout, uninstall/update, then save sync (Ren'Py first) with its own ADR.
+4. **Windows games start through `proton run`, not through a Steam compatibility tool.** The shortcut's exe stays
+   `rom-launcher-ng`, so Steam's `SpecifyCompatTool` would run the wrapper script under Wine. `launch_options` is
+   `env -C "<dir>" STEAM_COMPAT_DATA_PATH=<prefix> STEAM_COMPAT_CLIENT_INSTALL_PATH=<steam> <proton> run "<exe>"`. The
+   prefix lives at `<drive>/Games/.prefixes/<GameDir>`, so recreating the tile (a new appId) never loses it or the saves
+   inside it. Proton is "Proton - Experimental" under Steam's `steamapps/common`, else the newest build in
+   `compatibilitytools.d`; with none installed the game installs but has empty `launch_options` (`launcher_missing`).
+   **Not yet verified on a device**: whether `proton run` outside Steam's container starts every game.
+5. **Archives go through the queue as multi-file jobs** (`is_multi`, ETag/`If-Range` resume, space for two copies),
+   are unpacked by pure-Rust readers (zip, 7z, tar, gz, bz2, xz, zst; the format is read from the first bytes), and
+   moved into place with one rename. `bsdtar` is used only when the zip reader rejects an archive (the Zip64 case in
+   the brief); its result is checked for escaping links. Nothing half-unpacked is ever left at `<GameDir>`; a folder
+   without this ROM's marker file is never replaced.
+6. **Launcher detection** (`domain/pc_launcher.rs`): Ren'Py `.sh` (next to `lib/` and `game/`), then a native binary,
+   then another script, then a Windows `.exe`; installers, `*-32.exe` and crash handlers are ignored. Ties go to the
+   file named like the game and are logged. A choice in the UI is not built yet.
+7. **After install** (`finish_pc_install`): the tile goes into the `itch` collection (kv `pc_collection_name` changes
+   it) and gets the mouse-pad layout, copied from the user's existing `paprika trainer` layout (or a shipped
+   `defaults/controller_neptune_pc.vdf`) with the key `name.lower()` minus colons. Uninstall removes game folder,
+   prefix and layout; it only ever deletes a direct child of a `Games` folder.
+8. **Save sync reuses the Switch engine** (`compute_sync_action`, `overwrite=false`, conflicts, slots, backups). The save
+   subject is a *save root* stored in `kv_config` (`pc_save_root:<rom_id>`): `renpy:<folder>` (`~/.renpy/<folder>`, found
+   from `config.save_directory` in the game's `.rpy`, `.rpyc` or `.rpa`, else the single folder a session wrote, else the
+   user's pick), `proton:<path below steamuser>` (same proposal rule, chosen from `AppData/*`, `Documents/*`,
+   `Saved Games/*`) or `none` (registry-only, shown as "Saves not syncable"). Archive entries are `renpy/<folder>/...`
+   and `proton/<path>/...`; the existing "Choose save folder" dialog is reused unchanged. `persistent` is synced; `*.tmp`,
+   `*.new` and backups are not.
+
+## Open points (need a device)
+
+- `proton run` without the Steam runtime container, per game.
+- Whether Ren'Py rewrites `persistent` on every launch (two devices would then conflict every session). The engine
+  treats a change on one side only as an ordinary upload; if this turns out to matter, `persistent` needs its own rule.
+- Range/`206` and a strong ETag from RomM for the single-file PC archives (otherwise a dropped connection restarts).
+- A launcher picker for archives with several candidates.
 
 ## Consequences
 

@@ -9,6 +9,7 @@ pub mod emudeck_health;
 pub mod pc_install;
 pub mod pc_controller;
 pub mod pc_launcher;
+pub mod pc_save;
 pub mod emulator_table;
 pub mod errors;
 pub mod install_layout;

@@ -6,6 +6,9 @@ import { formatBytes, formatTimeAgo } from "../utils/formatters";
 import { detach } from "../utils/detach";
 import type { SaveTitleInfo } from "../types";
 
+/** The save folder value of a PC game whose progress lives somewhere that cannot be synced (the Wine registry). */
+const NOT_SYNCABLE = "none";
+
 const say = (body: string) => toaster.toast({ title: "EmuDecky RomM Manager", body });
 
 interface Props {
@@ -97,7 +100,9 @@ const SaveSetupModal: FC<Props> = ({ romId, onDone, close }) => {
             )}
             {info.candidates.map((c) => (
               <DialogButton key={c.title_id} style={{ marginBottom: "6px" }} onClick={() => detach(choose(c.title_id, "manual"))}>
-                {c.title_id} · {c.files} files · {formatBytes(c.bytes)} · {formatTimeAgo(new Date(c.newest * 1000).toISOString()) ?? ""}
+                {c.title_id === NOT_SYNCABLE
+                  ? "This game's saves cannot be synced"
+                  : `${c.title_id} · ${c.files} files · ${formatBytes(c.bytes)} · ${formatTimeAgo(new Date(c.newest * 1000).toISOString()) ?? ""}`}
               </DialogButton>
             ))}
           </>

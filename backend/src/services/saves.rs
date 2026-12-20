@@ -27,7 +27,16 @@ use crate::services::ports::{
     Clock, EventSink, KvConfigRepo, LibraryRepo, RommConnectionApi, RommSavesApi, SaveSafety, SaveStateRepo, SaveUpload, SettingsPersister,
     SettingsStore, TitleIdRepo,
 };
+use crate::domain::pc_install::is_pc_native;
+use crate::domain::pc_launcher::is_windows_launcher;
+use crate::domain::pc_save::SaveRoot;
+use crate::domain::rom_install::RomInstall;
 use crate::util::path_safety::basename;
+
+/// PC games have no Switch title; the field a request carries for it is a fixed placeholder they never read.
+fn no_title() -> TitleId {
+    TitleId::parse("0100000000000000").unwrap_or_else(|| unreachable!("a valid title id literal"))
+}
 
 pub const DEVICE_ID_KEY: &str = "device_id";
 const SYNC_DISABLED: &str = "Save sync is disabled";
@@ -41,6 +50,32 @@ pub struct LocalRequest {
     pub title: TitleId,
     /// The chosen user profile folder (Eden/yuzu); ignored by Ryujinx.
     pub profile: Option<String>,
+    /// Set for a PC game (ADR-0024): the folder to read or replace and the archive path prefix of its files.
+    pub pc: Option<PcLocation>,
+}
+
+/// Where a PC game's save lives on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PcLocation {
+    pub dir: String,
+    /// Every archive entry of this save starts with it (`renpy/<folder>/`, `proton/<path>/`).
+    pub prefix: String,
+}
+
+/// Where PC games keep their saves (Ren'Py's `~/.renpy`, the Proton prefix) and what is in those folders.
+#[async_trait]
+pub trait PcSaveLocator: Send + Sync {
+    /// `~/.renpy/<folder>`.
+    async fn renpy_dir(&self, folder: &str) -> Option<String>;
+    /// `<prefix of game_dir>/pfx/drive_c/users/steamuser/<rel>`.
+    async fn proton_dir(&self, game_dir: &str, rel: &str) -> Option<String>;
+    /// Whether the game's Proton prefix has been created (the game ran at least once).
+    async fn prefix_ready(&self, game_dir: &str) -> bool;
+    /// `config.save_directory` read from a Ren'Py game's scripts.
+    async fn detect_renpy(&self, game_dir: &str) -> Option<String>;
+    /// The folders a play session may have written, keyed by their root value (the folder name / the path below
+    /// `steamuser`), with what they hold.
+    async fn folders(&self, windows: bool, game_dir: &str) -> BTreeMap<String, FolderStamp>;
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -98,6 +133,7 @@ pub struct SaveServiceConfig {
     pub kv: Arc<dyn KvConfigRepo>,
     pub emulators: Arc<dyn RomEmulator>,
     pub local: Arc<dyn LocalSaves>,
+    pub pc: Arc<dyn PcSaveLocator>,
     pub clock: Arc<dyn Clock>,
     pub host: Arc<dyn HostIdentity>,
     pub plugin_version: String,
@@ -164,6 +200,10 @@ pub enum Unsupported {
     NoTitle,
     NoSaveFolder(String),
     NeedsProfile(Vec<ProfileInfo>),
+    /// A Windows game that has never run: its Proton prefix does not exist yet.
+    PrefixNotCreated,
+    /// The game keeps its progress somewhere that cannot be synced (the Wine registry).
+    NotSyncable,
 }
 
 impl Unsupported {
@@ -175,6 +215,8 @@ impl Unsupported {
             Unsupported::NoTitle => "needs_title_id",
             Unsupported::NoSaveFolder(_) => "no_save_folder",
             Unsupported::NeedsProfile(_) => "needs_profile",
+            Unsupported::PrefixNotCreated => "prefix_missing",
+            Unsupported::NotSyncable => "not_syncable",
         }
     }
 
@@ -187,6 +229,8 @@ impl Unsupported {
             Unsupported::NoTitle => "Choose save folder".into(),
             Unsupported::NoSaveFolder(_) => "Emulator save folder not found".into(),
             Unsupported::NeedsProfile(_) => "Choose profile".into(),
+            Unsupported::PrefixNotCreated => "Prefix not created yet".into(),
+            Unsupported::NotSyncable => "Saves not syncable".into(),
         }
     }
 
@@ -206,11 +250,13 @@ struct Subject {
     profile: Option<String>,
     file_name: String,
     system: String,
+    /// Set for a PC game: where its save is and how its archive entries are named.
+    pc: Option<PcLocation>,
 }
 
 impl Subject {
     fn request(&self) -> LocalRequest {
-        LocalRequest { emulator: self.emulator.clone(), title: self.title, profile: self.profile.clone() }
+        LocalRequest { emulator: self.emulator.clone(), title: self.title, profile: self.profile.clone(), pc: self.pc.clone() }
     }
 }
 
@@ -267,6 +313,9 @@ pub struct SaveService {
     launch_snapshots: Mutex<HashMap<i64, BTreeMap<TitleId, FolderStamp>>>,
     /// The save folder a session touched, proposed once for confirmation (rom id -> title).
     proposals: Mutex<HashMap<i64, TitleId>>,
+    /// The same two for PC games, keyed by save-root value (a Ren'Py folder, a path below `steamuser`).
+    pc_snapshots: Mutex<HashMap<i64, BTreeMap<String, FolderStamp>>>,
+    pc_proposals: Mutex<HashMap<i64, String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -296,7 +345,7 @@ fn mtime_iso(epoch: f64) -> Option<String> {
 
 impl SaveService {
     pub fn new(config: SaveServiceConfig) -> Self {
-        Self { c: config, locks: Mutex::new(HashMap::new()), launch_snapshots: Mutex::new(HashMap::new()), proposals: Mutex::new(HashMap::new()) }
+        Self { c: config, locks: Mutex::new(HashMap::new()), launch_snapshots: Mutex::new(HashMap::new()), proposals: Mutex::new(HashMap::new()), pc_snapshots: Mutex::new(HashMap::new()), pc_proposals: Mutex::new(HashMap::new()) }
     }
 
     fn rom_lock(&self, rom_id: i64) -> Arc<tokio::sync::Mutex<()>> {
@@ -409,6 +458,9 @@ impl SaveService {
     async fn subject(&self, rom_id: i64) -> Result<Subject, Unsupported> {
         let rom = self.c.library.rom(rom_id).await.ok().flatten().ok_or(Unsupported::NotInstalled)?;
         let install = self.c.library.install(rom_id).await.ok().flatten().ok_or(Unsupported::NotInstalled)?;
+        if is_pc_native(&install.system) {
+            return self.pc_subject(rom_id, &install).await;
+        }
         let emulator = self.c.emulators.emulator_id(rom_id).await.ok_or(Unsupported::NoEmulator)?;
         if !matches!(emulator.as_str(), "eden" | "yuzu" | "ryujinx") {
             return Err(Unsupported::EmulatorNotSupported(emulator));
@@ -429,7 +481,62 @@ impl SaveService {
             }
         };
         let _ = rom;
-        Ok(Subject { rom_id, file_name: format!("{}.zip", title.to_hex()), emulator, title, profile, system: install.system })
+        Ok(Subject { rom_id, file_name: format!("{}.zip", title.to_hex()), emulator, title, profile, system: install.system, pc: None })
+    }
+
+    // ── PC games (ADR-0024) ─────────────────────────────────────────────────
+
+    fn pc_game_dir(install: &RomInstall) -> String {
+        install.rom_dir.clone().unwrap_or_else(|| install.file_path.rsplit_once('/').map_or(String::new(), |(d, _)| d.to_string()))
+    }
+
+    /// The save folder of a PC game: the one stored (chosen, or learned), else a Ren'Py `save_directory` read from the
+    /// game's scripts (stored then). `None` until it is known: the game launches, its saves are not synced.
+    async fn pc_root(&self, rom_id: i64, install: &RomInstall) -> Option<(SaveRoot, String)> {
+        let key = format!("pc_save_root:{rom_id}");
+        if let Ok(Some(text)) = self.c.kv.get(&key).await {
+            if let Some(root) = SaveRoot::parse(&text) {
+                let source = self.c.kv.get(&format!("pc_save_source:{rom_id}")).await.ok().flatten().unwrap_or_else(|| "manual".into());
+                return Some((root, source));
+            }
+        }
+        if is_windows_launcher(&install.file_path) {
+            return None;
+        }
+        let folder = self.c.pc.detect_renpy(&Self::pc_game_dir(install)).await?;
+        let root = SaveRoot::Renpy(folder);
+        let _ = self.c.kv.set(&key, &root.encode()).await;
+        let _ = self.c.kv.set(&format!("pc_save_source:{rom_id}"), "file_name").await;
+        Some((root, "file_name".into()))
+    }
+
+    async fn pc_subject(&self, rom_id: i64, install: &RomInstall) -> Result<Subject, Unsupported> {
+        let game_dir = Self::pc_game_dir(install);
+        let windows = is_windows_launcher(&install.file_path);
+        let Some((root, _)) = self.pc_root(rom_id, install).await else {
+            return Err(if windows && !self.c.pc.prefix_ready(&game_dir).await { Unsupported::PrefixNotCreated } else { Unsupported::NoTitle });
+        };
+        let (emulator, dir) = match &root {
+            SaveRoot::NotSyncable => return Err(Unsupported::NotSyncable),
+            SaveRoot::Renpy(folder) => ("renpy", self.c.pc.renpy_dir(folder).await),
+            SaveRoot::Proton(rel) => {
+                if !self.c.pc.prefix_ready(&game_dir).await {
+                    return Err(Unsupported::PrefixNotCreated);
+                }
+                ("proton", self.c.pc.proton_dir(&game_dir, rel).await)
+            }
+        };
+        let dir = dir.ok_or_else(|| Unsupported::NoSaveFolder("the save folder is not a valid path".into()))?;
+        let prefix = root.entry_prefix().ok_or(Unsupported::NotSyncable)?;
+        Ok(Subject {
+            rom_id,
+            emulator: emulator.into(),
+            title: no_title(),
+            profile: None,
+            file_name: root.archive_name(),
+            system: install.system.clone(),
+            pc: Some(PcLocation { dir, prefix }),
+        })
     }
 
     async fn read_local(&self, subject: &Subject) -> Result<Option<LocalView>, SaveErr> {
@@ -489,7 +596,10 @@ impl SaveService {
             }
         }
         for entry in &entries {
-            let valid_title = entry.path.split('/').nth(1) == Some(subject.title.to_hex().as_str());
+            let valid_title = match &subject.pc {
+                Some(pc) => entry.path.starts_with(&pc.prefix),
+                None => entry.path.split('/').nth(1) == Some(subject.title.to_hex().as_str()),
+            };
             if !valid_title {
                 return Err("the downloaded save belongs to another game".into());
             }
@@ -799,6 +909,13 @@ impl SaveService {
 
     /// Remember the title folders before a launch of a game whose title is not known yet.
     async fn take_launch_snapshot(&self, rom_id: i64) {
+        if let Some(install) = self.pc_install(rom_id).await {
+            if self.pc_root(rom_id, &install).await.is_none() {
+                let folders = self.c.pc.folders(is_windows_launcher(&install.file_path), &Self::pc_game_dir(&install)).await;
+                lock(&self.pc_snapshots).insert(rom_id, folders);
+            }
+            return;
+        }
         if self.title_for(rom_id).await.is_some() {
             return;
         }
@@ -808,7 +925,30 @@ impl SaveService {
     }
 
     /// After the game exits: when exactly one title folder changed, propose it (the user confirms; nothing is bound here).
+    async fn pc_install(&self, rom_id: i64) -> Option<RomInstall> {
+        self.c.library.install(rom_id).await.ok().flatten().filter(|i| is_pc_native(&i.system))
+    }
+
+    async fn learn_pc_session(&self, rom_id: i64, install: &RomInstall) {
+        let Some(before) = lock(&self.pc_snapshots).remove(&rom_id) else { return };
+        let after = self.c.pc.folders(is_windows_launcher(&install.file_path), &Self::pc_game_dir(install)).await;
+        let changed: Vec<&String> = after.iter().filter(|(name, stamp)| before.get(*name) != Some(*stamp)).map(|(name, _)| name).collect();
+        let windows = is_windows_launcher(&install.file_path);
+        match changed.as_slice() {
+            [one] => {
+                let root = if windows { SaveRoot::Proton((*one).clone()) } else { SaveRoot::Renpy((*one).clone()) };
+                lock(&self.pc_proposals).insert(rom_id, root.encode());
+            }
+            _ => {
+                lock(&self.pc_proposals).remove(&rom_id);
+            }
+        }
+    }
+
     async fn learn_from_session(&self, rom_id: i64) {
+        if let Some(install) = self.pc_install(rom_id).await {
+            return self.learn_pc_session(rom_id, &install).await;
+        }
         let Some(before) = lock(&self.launch_snapshots).remove(&rom_id) else { return };
         let Some((_, after)) = self.snapshot_of(rom_id).await else { return };
         let changed = crate::domain::switch_save::changed_titles(&before, &after);
@@ -824,6 +964,9 @@ impl SaveService {
 
     /// Everything the "choose save folder / profile" UI needs for a ROM.
     pub async fn get_save_title_info(&self, rom_id: i64) -> Value {
+        if let Some(install) = self.pc_install(rom_id).await {
+            return self.pc_title_info(rom_id, &install).await;
+        }
         let stored = self.c.titles.get(rom_id).await.ok().flatten();
         let title = self.title_for(rom_id).await;
         let source = stored.map(|s| s.source).or_else(|| title.map(|_| "file_name".to_string()));
@@ -859,10 +1002,75 @@ impl SaveService {
         })
     }
 
+    /// `get_save_title_info` of a PC game: the same shape, the "title id" being the save root (`renpy:<folder>`,
+    /// `proton:<path>` or `none`).
+    async fn pc_title_info(&self, rom_id: i64, install: &RomInstall) -> Value {
+        let windows = is_windows_launcher(&install.file_path);
+        let known = self.pc_root(rom_id, install).await;
+        let mut candidates: Vec<Value> = self
+            .c
+            .pc
+            .folders(windows, &Self::pc_game_dir(install))
+            .await
+            .into_iter()
+            .map(|(name, s)| {
+                let root = if windows { SaveRoot::Proton(name) } else { SaveRoot::Renpy(name) };
+                json!({"title_id": root.encode(), "files": s.files, "bytes": s.bytes, "newest": s.newest})
+            })
+            .collect();
+        if windows {
+            // A game whose progress is in the Wine registry has no folder to point at.
+            candidates.push(json!({"title_id": SaveRoot::NotSyncable.encode(), "files": 0, "bytes": 0, "newest": 0}));
+        }
+        json!({
+            "success": true,
+            "title_id": known.as_ref().map(|(r, _)| r.encode()),
+            "source": known.map(|(_, s)| s),
+            "proposal": lock(&self.pc_proposals).get(&rom_id).cloned(),
+            "candidates": candidates,
+            "profiles": [],
+            "profile": null,
+        })
+    }
+
+    async fn set_pc_save_root(&self, rom_id: i64, install: &RomInstall, value: Option<&str>, source: &str) -> Value {
+        let key = format!("pc_save_root:{rom_id}");
+        let Some(text) = value.filter(|t| !t.is_empty()) else {
+            let _ = self.c.kv.delete(&key).await;
+            let _ = self.c.kv.delete(&format!("pc_save_source:{rom_id}")).await;
+            lock(&self.pc_proposals).remove(&rom_id);
+            return json!({"success": true, "message": "Save folder cleared"});
+        };
+        let Some(root) = SaveRoot::parse(text) else {
+            return json!({"success": false, "reason": "invalid_save_folder", "message": "Not a save folder of a PC game"});
+        };
+        let windows = is_windows_launcher(&install.file_path);
+        if matches!(root, SaveRoot::Renpy(_)) == windows && !matches!(root, SaveRoot::NotSyncable) {
+            return json!({"success": false, "reason": "invalid_save_folder", "message": "That save folder does not belong to this kind of game"});
+        }
+        let previous = self.c.kv.get(&key).await.ok().flatten();
+        let source = if source == "learned" { "learned" } else { "manual" };
+        let stored = self.c.kv.set(&key, &root.encode()).await.is_ok() && self.c.kv.set(&format!("pc_save_source:{rom_id}"), source).await.is_ok();
+        if !stored {
+            return json!({"success": false, "reason": "unknown", "message": "Could not store the save folder"});
+        }
+        // A different folder invalidates the baselines of the old one.
+        if previous.as_deref() != Some(root.encode().as_str()) {
+            let mut state = self.state_of(rom_id).await;
+            state.clear_baselines();
+            let _ = self.c.state.save(rom_id, &state).await;
+        }
+        lock(&self.pc_proposals).remove(&rom_id);
+        json!({"success": true, "message": "Save folder set", "title_id": root.encode()})
+    }
+
     /// Bind (or with `None` unbind) a ROM's title ID after the user's confirmation.
     pub async fn set_save_title_id(&self, rom_id: i64, title_id: Option<&str>, source: &str) -> Value {
         let lock_ = self.rom_lock(rom_id);
         let _guard = lock_.lock().await;
+        if let Some(install) = self.pc_install(rom_id).await {
+            return self.set_pc_save_root(rom_id, &install, title_id, source).await;
+        }
         let Some(text) = title_id.filter(|t| !t.is_empty()) else {
             let _ = self.c.titles.clear(rom_id).await;
             lock(&self.proposals).remove(&rom_id);

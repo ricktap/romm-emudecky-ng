@@ -37,6 +37,19 @@ describe("SaveSetupModal", () => {
     expect(getSaveTitleInfo).toHaveBeenCalledTimes(2);
   });
 
+  it("lets a PC game be marked as not syncable and binds a Ren'Py folder like any other save folder", async () => {
+    const { getByText } = await open({
+      candidates: [
+        { title_id: "renpy:Game-1", files: 2, bytes: 100, newest: 1_700_000_000 },
+        { title_id: "none", files: 0, bytes: 0, newest: 0 },
+      ],
+    });
+    await act(async () => { fireEvent.click(getByText("This game's saves cannot be synced")); });
+    expect(setSaveTitleId).toHaveBeenCalledWith(7, "none", "manual");
+    await act(async () => { fireEvent.click(getByText(/renpy:Game-1 · 2 files/)); });
+    expect(setSaveTitleId).toHaveBeenCalledWith(7, "renpy:Game-1", "manual");
+  });
+
   it("offers the folder that changed while playing as a learned choice", async () => {
     const { getByText } = await open({ proposal: "01008CF01BAAC000" });
     await act(async () => { fireEvent.click(getByText("Use 01008CF01BAAC000 (saved while you played)")); });

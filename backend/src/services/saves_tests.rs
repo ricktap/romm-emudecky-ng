@@ -262,6 +262,18 @@ impl LocalSaves for FakeLocal {
     }
 }
 
+/// No PC game anywhere: the Switch tests never reach it.
+struct NoPc;
+
+#[async_trait]
+impl PcSaveLocator for NoPc {
+    async fn renpy_dir(&self, _: &str) -> Option<String> { None }
+    async fn proton_dir(&self, _: &str, _: &str) -> Option<String> { None }
+    async fn prefix_ready(&self, _: &str) -> bool { false }
+    async fn detect_renpy(&self, _: &str) -> Option<String> { None }
+    async fn folders(&self, _: bool, _: &str) -> BTreeMap<String, FolderStamp> { BTreeMap::new() }
+}
+
 struct FixedEmulator(Mutex<Option<String>>);
 
 #[async_trait]
@@ -327,6 +339,7 @@ async fn env_with(file_name: &str, enabled: bool) -> Env {
         kv: kv.clone(),
         emulators: emulator.clone(),
         local: local.clone(),
+        pc: Arc::new(NoPc),
         clock: Arc::new(FakeClock::default()),
         host: Arc::new(TestHost),
         plugin_version: "9.9.9".into(),
@@ -435,6 +448,7 @@ async fn rebuild_config(e: &Env) -> SaveServiceConfig {
         kv: e.kv.clone(),
         emulators: e.emulator.clone(),
         local: e.local.clone(),
+        pc: Arc::new(NoPc),
         clock: Arc::new(FakeClock::default()),
         host: Arc::new(TestHost),
         plugin_version: "9.9.9".into(),
@@ -1078,4 +1092,186 @@ async fn a_game_whose_save_cannot_be_located_never_shows_the_slot_wizard() {
     e.api.seed(ROM, "Mine", FILE, &zelda_save("x"), OTHER);
     let info = e.svc.get_save_setup_info(ROM).await;
     assert_eq!((info["recommended_action"].clone(), info["unsupported_reason"].clone()), (json!("auto_confirm_default"), json!("needs_title_id")), "{info}");
+}
+
+// ── PC games (ADR-0024) ────────────────────────────────────────────────────
+
+mod pc {
+    use super::*;
+    use crate::adapters::{pc_save_files::PcSaveFiles, routing_saves::RoutingSaves, switch_saves::SwitchSaves};
+
+    const PC_ROM: i64 = 31;
+
+    struct PcEnv {
+        e: Env,
+        svc: Arc<SaveService>,
+        home: std::path::PathBuf,
+        games: std::path::PathBuf,
+    }
+
+    async fn pc_env(launcher: &str) -> PcEnv {
+        let e = env().await;
+        let home = e._dir.path().join("home");
+        let games = e._dir.path().join("Games");
+        let game = games.join("Game");
+        std::fs::create_dir_all(game.join("game")).unwrap();
+        let (file, dir) = (format!("{}/{launcher}", game.display()), game.to_string_lossy().into_owned());
+        e.db.call(move |c| {
+            c.execute("INSERT INTO roms (rom_id, platform_slug, name, fs_name, last_synced_at) VALUES (31, 'pc-native', 'Game', 'g.zip', '2026-01-01')", [])?;
+            c.execute("INSERT INTO rom_installs (rom_id, file_path, rom_dir, platform_slug, system, installed_at) VALUES (31, ?1, ?2, 'pc-native', 'pc-native', '2026-01-01')", [&file, &dir])
+        })
+        .await
+        .unwrap();
+        let files = PcSaveFiles::new(home.clone());
+        let svc = SaveService::new(SaveServiceConfig {
+            local: Arc::new(RoutingSaves::new(SwitchSaves::new(home.clone()), files.clone())),
+            pc: Arc::new(files),
+            ..rebuild_config(&e).await
+        });
+        PcEnv { e, svc: Arc::new(svc), home, games }
+    }
+
+    fn write(path: &std::path::Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn options(env: &PcEnv, folder: &str) {
+        write(&env.games.join("Game/game/options.rpy"), &format!("define config.save_directory = \"{folder}\"\n"));
+    }
+
+    #[tokio::test]
+    async fn a_renpy_save_round_trips_through_romm_persistent_included_and_restores_after_deleting_it() {
+        let p = pc_env("Game.sh").await;
+        options(&p, "Game-1534");
+        let dir = p.home.join(".renpy/Game-1534");
+        write(&dir.join("1-1-LT1.save"), "slot");
+        write(&dir.join("persistent"), "unlocks");
+        write(&dir.join("persistent.new"), "staging, never synced");
+        let r = p.svc.sync_rom_saves(PC_ROM).await;
+        assert_eq!((r["success"].clone(), r["synced"].clone()), (json!(true), json!(1)), "{r}");
+        let head = p.e.api.head(PC_ROM, "default").unwrap();
+        assert_eq!(head["file_name"], "Game-1534.zip");
+        let want = vec![
+            ArchiveEntry { path: "renpy/Game-1534/1-1-LT1.save".into(), data: b"slot".to_vec() },
+            ArchiveEntry { path: "renpy/Game-1534/persistent".into(), data: b"unlocks".to_vec() },
+        ];
+        assert_eq!(head["content_hash"], save_archive::content_hash(&want));
+        assert_eq!(p.svc.sync_rom_saves(PC_ROM).await["synced"], 0, "an unchanged session is not a change");
+        // The local copy is lost; the next sync brings it back from RomM.
+        std::fs::remove_dir_all(&dir).unwrap();
+        let back = p.svc.sync_rom_saves(PC_ROM).await;
+        assert_eq!(back["synced"], 1, "{back}");
+        assert_eq!(std::fs::read(dir.join("persistent")).unwrap(), b"unlocks");
+        assert_eq!(std::fs::read(dir.join("1-1-LT1.save")).unwrap(), b"slot");
+    }
+
+    #[tokio::test]
+    async fn a_change_only_to_persistent_is_an_ordinary_upload_and_a_change_on_both_sides_is_a_conflict_with_a_backup() {
+        let p = pc_env("Game.sh").await;
+        options(&p, "Game-9");
+        let dir = p.home.join(".renpy/Game-9");
+        write(&dir.join("persistent"), "v1");
+        p.svc.sync_rom_saves(PC_ROM).await;
+        write(&dir.join("persistent"), "v2");
+        let up = p.svc.sync_rom_saves(PC_ROM).await;
+        assert_eq!((up["synced"].clone(), up["conflicts"].clone()), (json!(1), json!([])), "{up}");
+        // another device uploads, and this one changes too
+        let other = vec![ArchiveEntry { path: "renpy/Game-9/persistent".into(), data: b"from the other".to_vec() }];
+        p.e.api.seed(PC_ROM, "default", "Game-9.zip", &other, OTHER);
+        write(&dir.join("persistent"), "v3");
+        let r = p.svc.sync_rom_saves(PC_ROM).await;
+        assert_eq!(r["conflicts"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(std::fs::read(dir.join("persistent")).unwrap(), b"v3", "the local save is untouched until the user decides");
+        let status = p.svc.get_save_status(PC_ROM).await;
+        assert_eq!(status["conflicts"].as_array().unwrap().len(), 1);
+        let id = status["conflicts"][0]["server_save_id"].as_i64().unwrap();
+        let used = p.svc.resolve_sync_conflict(PC_ROM, "Game-9.zip", id, "use_server").await;
+        assert_eq!(used["success"], true, "{used}");
+        assert_eq!(std::fs::read(dir.join("persistent")).unwrap(), b"from the other");
+        assert_eq!(std::fs::read(p.home.join(".renpy/Game-9.romm-backup/persistent")).unwrap(), b"v3");
+    }
+
+    #[tokio::test]
+    async fn a_game_without_a_known_folder_asks_for_one_proposes_the_folder_a_session_wrote_and_syncs_once_confirmed() {
+        let p = pc_env("Game.sh").await;
+        write(&p.home.join(".renpy/Other-1/persistent"), "someone else");
+        let status = p.svc.get_save_status(PC_ROM).await;
+        assert_eq!(status["unsupported_reason"], "needs_title_id");
+        assert_eq!(status["save_sync_display"]["label"], "Choose save folder");
+        assert_eq!(p.svc.pre_launch_sync(PC_ROM).await["unsupported"], true);
+        write(&p.home.join(".renpy/Game-77/persistent"), "new");
+        p.svc.post_exit_sync(PC_ROM).await;
+        let info = p.svc.get_save_title_info(PC_ROM).await;
+        assert_eq!((info["proposal"].clone(), info["title_id"].clone()), (json!("renpy:Game-77"), Value::Null));
+        assert_eq!(info["candidates"].as_array().unwrap().len(), 2);
+        assert_eq!(p.svc.set_save_title_id(PC_ROM, Some("renpy:Game-77"), "learned").await["success"], true);
+        let info = p.svc.get_save_title_info(PC_ROM).await;
+        assert_eq!((info["title_id"].clone(), info["source"].clone(), info["proposal"].clone()), (json!("renpy:Game-77"), json!("learned"), Value::Null));
+        assert_eq!(p.svc.sync_rom_saves(PC_ROM).await["synced"], 1);
+    }
+
+    #[tokio::test]
+    async fn hostile_or_mismatched_save_folders_are_refused_and_clearing_forgets_the_choice() {
+        let p = pc_env("Game.sh").await;
+        for bad in ["renpy:../../etc", "renpy:a/b", "proton:AppData/x", "garbage", "none-of-it"] {
+            let r = p.svc.set_save_title_id(PC_ROM, Some(bad), "manual").await;
+            assert_eq!(r["success"], false, "{bad}: {r}");
+        }
+        assert_eq!(p.svc.set_save_title_id(PC_ROM, Some("renpy:Fine-1"), "manual").await["success"], true);
+        assert_eq!(p.svc.set_save_title_id(PC_ROM, None, "manual").await["success"], true);
+        assert_eq!(p.svc.get_save_title_info(PC_ROM).await["title_id"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_download_naming_another_save_folder_is_never_written() {
+        let p = pc_env("Game.sh").await;
+        options(&p, "Game-5");
+        p.e.api.seed(PC_ROM, "default", "Game-5.zip", &[ArchiveEntry { path: "renpy/Elsewhere/persistent".into(), data: b"x".to_vec() }], OTHER);
+        let r = p.svc.sync_rom_saves(PC_ROM).await;
+        assert!(!r["errors"].as_array().unwrap().is_empty(), "{r}");
+        assert!(!p.home.join(".renpy/Game-5").exists() && !p.home.join(".renpy/Elsewhere").exists());
+    }
+
+    #[tokio::test]
+    async fn proton_games_wait_for_their_prefix_then_take_a_folder_or_are_marked_not_syncable() {
+        let p = pc_env("Game.exe").await;
+        let status = p.svc.get_save_status(PC_ROM).await;
+        assert_eq!((status["unsupported_reason"].clone(), status["save_sync_display"]["label"].clone()), (json!("prefix_missing"), json!("Prefix not created yet")));
+        let user = p.games.join(".prefixes/Game/pfx/drive_c/users/steamuser");
+        write(&user.join("AppData/LocalLow/Co/Prod/slot1.dat"), "progress");
+        write(&user.join("AppData/Roaming/Engine/other.dat"), "x");
+        let info = p.svc.get_save_title_info(PC_ROM).await;
+        let ids: Vec<String> = info["candidates"].as_array().unwrap().iter().map(|c| c["title_id"].as_str().unwrap().to_string()).collect();
+        assert_eq!(ids, ["proton:AppData/LocalLow/Co/Prod", "proton:AppData/Roaming/Engine", "none"]);
+        assert_eq!(p.svc.get_save_status(PC_ROM).await["unsupported_reason"], "needs_title_id");
+        assert_eq!(p.svc.set_save_title_id(PC_ROM, Some("renpy:Nope"), "manual").await["success"], false, "a Windows game has no Ren'Py folder");
+        assert_eq!(p.svc.set_save_title_id(PC_ROM, Some("proton:AppData/LocalLow/Co/Prod"), "manual").await["success"], true);
+        let r = p.svc.sync_rom_saves(PC_ROM).await;
+        assert_eq!(r["synced"], 1, "{r}");
+        let head = p.e.api.head(PC_ROM, "default").unwrap();
+        assert_eq!(head["file_name"], "AppData_LocalLow_Co_Prod.zip");
+        // After the tile was recreated (a new prefix), the same relative folder is found again.
+        std::fs::remove_dir_all(&user).unwrap();
+        write(&user.join("marker"), "fresh prefix");
+        assert_eq!(p.svc.sync_rom_saves(PC_ROM).await["synced"], 1);
+        assert_eq!(std::fs::read(user.join("AppData/LocalLow/Co/Prod/slot1.dat")).unwrap(), b"progress");
+        // Registry-only games are marked, and never fail a launch.
+        assert_eq!(p.svc.set_save_title_id(PC_ROM, Some("none"), "manual").await["success"], true);
+        let status = p.svc.get_save_status(PC_ROM).await;
+        assert_eq!((status["unsupported_reason"].clone(), status["save_sync_display"]["label"].clone()), (json!("not_syncable"), json!("Saves not syncable")));
+        let launch = p.svc.pre_launch_sync(PC_ROM).await;
+        assert_eq!((launch["success"].clone(), launch["unsupported"].clone()), (json!(true), json!(true)));
+    }
+
+    #[tokio::test]
+    async fn deleting_local_saves_moves_a_pc_save_aside() {
+        let p = pc_env("Game.sh").await;
+        options(&p, "Game-3");
+        write(&p.home.join(".renpy/Game-3/persistent"), "p");
+        let r = p.svc.delete_local_saves(PC_ROM).await;
+        assert_eq!(r["success"], true, "{r}");
+        assert!(!p.home.join(".renpy/Game-3").exists());
+        assert!(p.home.join(".renpy/Game-3.romm-backup/persistent").exists());
+    }
 }
