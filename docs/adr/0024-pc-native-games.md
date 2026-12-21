@@ -39,7 +39,8 @@ existing durable queue, unpacked into a folder and started from a Steam shortcut
    without this ROM's marker file is never replaced.
 6. **Launcher detection** (`domain/pc_launcher.rs`): Ren'Py `.sh` (next to `lib/` and `game/`), then a native binary,
    then another script, then a Windows `.exe`; installers, `*-32.exe` and crash handlers are ignored. Ties go to the
-   file named like the game and are logged. A choice in the UI is not built yet.
+   file named like the game. The other candidates of the same kind show up in the existing launch-file picker (the
+   recorded one stays the default, so a re-bake never switches program).
 7. **After install** (`finish_pc_install`): the tile goes into the `itch` collection (kv `pc_collection_name` changes
    it) and gets the mouse-pad layout, copied from the user's existing `paprika trainer` layout (or a shipped
    `defaults/controller_neptune_pc.vdf`) with the key `name.lower()` minus colons. Uninstall removes game folder,
@@ -58,7 +59,6 @@ existing durable queue, unpacked into a folder and started from a Steam shortcut
 - Whether Ren'Py rewrites `persistent` on every launch (two devices would then conflict every session). The engine
   treats a change on one side only as an ordinary upload; if this turns out to matter, `persistent` needs its own rule.
 - Range/`206` and a strong ETag from RomM for the single-file PC archives (otherwise a dropped connection restarts).
-- A launcher picker for archives with several candidates.
 
 ## Consequences
 

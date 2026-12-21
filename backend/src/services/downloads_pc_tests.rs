@@ -279,3 +279,21 @@ async fn finishing_is_a_no_op_for_other_systems_and_tolerates_a_missing_template
     let done = finisher(&env).finish(ROM).await;
     assert_eq!((done["pc"].clone(), done["layout"].clone()), (true.into(), Value::Null));
 }
+
+#[tokio::test]
+async fn several_programs_in_one_game_can_be_chosen_and_the_recorded_one_stays_the_default() {
+    let zip = zip_bytes(&[("Game/Alpha.exe", b"MZ"), ("Game/Beta.exe", b"MZ"), ("Game/Beta_Data/x", b"1")]);
+    let env = env_with("Beta", "beta.zip", zip).await;
+    *env.locator.proton.lock().unwrap() = Some(("/p/proton".into(), "/s".into()));
+    env.svc.start_download(ROM).await;
+    env.wait_status(ROM, "completed").await;
+    let install = env.library.install(ROM).await.unwrap().unwrap();
+    assert!(install.file_path.ends_with("/Beta/Beta.exe"), "{}", install.file_path);
+    let found = env.launch.enumerate_launch_files(&install).await;
+    assert_eq!(found.iter().map(|d| d.filename.as_str()).collect::<Vec<_>>(), ["Beta.exe", "Alpha.exe"]);
+    assert_eq!(env.launch.resolve_bake_path(&install, None).await, install.file_path);
+    let picked = env.launch.resolve_bake_path(&install, Some("Alpha.exe")).await;
+    assert!(picked.ends_with("/Beta/Alpha.exe"));
+    let options = env.launch.launch_options_for_install(&install, None, &picked);
+    assert!(options.contains("\"/p/proton\" run") && options.ends_with("Alpha.exe\""), "{options}");
+}

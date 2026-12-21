@@ -15,7 +15,7 @@ use crate::domain::emulator_table::{EmulatorInvocation, EmulatorOption, StaleLay
 use crate::domain::launch::{LaunchResolution, build_launch_options, resolve_invocation};
 use crate::domain::rom_install::RomInstall;
 use crate::domain::pc_install::{is_pc_native, prefix_dir};
-use crate::domain::pc_launcher::{is_windows_launcher, native_prefix, proton_prefix};
+use crate::domain::pc_launcher::{PcFile, detect, is_windows_launcher, native_prefix, proton_prefix};
 use crate::services::ports::{
     DownloadFiles, EmulatorLocator, LaunchSnapshot, LibraryRepo, ProtonLocator, RomRow, SettingsStore, SystemResolver,
 };
@@ -127,6 +127,9 @@ impl LaunchService {
 
     /// The picker and every re-bake share exactly the same enumeration.
     pub async fn enumerate_launch_files(&self, install: &RomInstall) -> Vec<Disc> {
+        if is_pc_native(&install.system) {
+            return self.pc_launch_candidates(install).await;
+        }
         let Some(extensions) = crate::domain::emulator_table::launch_file_extensions(Some(&install.system)) else {
             return Vec::new();
         };
@@ -135,6 +138,32 @@ impl LaunchService {
         };
         let files = self.files.scan_files_with_sizes(folder).await;
         enumerate_size_ranked(&files, extensions)
+    }
+
+    /// The programs of a PC game that could be started, the one recorded at install time first (so a re-bake never
+    /// silently switches program). `filename` is the path inside the game folder: the persisted pick.
+    async fn pc_launch_candidates(&self, install: &RomInstall) -> Vec<Disc> {
+        let Some(folder) = install.rom_dir.as_deref() else { return Vec::new() };
+        let prefix = format!("{}/", folder.trim_end_matches('/'));
+        let files: Vec<PcFile> = self
+            .files
+            .scan_files_with_modes(folder)
+            .await
+            .into_iter()
+            .filter_map(|(path, size, exec)| path.strip_prefix(&prefix).map(|rel| PcFile { rel: rel.to_string(), size, exec }))
+            .collect();
+        let detection = detect(&files, "");
+        let mut rels: Vec<String> = detection.best.into_iter().chain(detection.alternatives).map(|l| l.rel).collect();
+        if let Some(recorded) = install.file_path.strip_prefix(&prefix)
+            && let Some(at) = rels.iter().position(|r| r == recorded)
+        {
+            let first = rels.remove(at);
+            rels.insert(0, first);
+        }
+        rels.into_iter()
+            .enumerate()
+            .map(|(i, rel)| Disc { path: format!("{prefix}{rel}"), label: rel.clone(), filename: rel, index: i + 1 })
+            .collect()
     }
 
     /// Resolve `emulator` into a launch-command prefix, re-probing a table
