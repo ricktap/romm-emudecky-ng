@@ -1,6 +1,7 @@
 import { definePlugin, addEventListener, removeEventListener, toaster, routerHook } from "@decky/api";
 import { FaGamepad } from "react-icons/fa";
 import { downloadKey } from "./utils/downloadKey";
+import { ensureEmulatorStarter } from "./utils/emulatorStarter";
 import { LibraryRoute } from "./components/LibraryRoute";
 import { LIBRARY_ROUTE } from "./utils/libraryRoute";
 import { QAMPanel } from "./components/QAMPanel";
@@ -166,6 +167,9 @@ export default definePlugin(() => {
     })(),
   );
 
+  // The "Eden" entry in the Steam library (opens Eden itself), made once when Eden is installed.
+  detach(ensureEmulatorStarter());
+
   // Register device and initialize session manager for save sync (if enabled)
   detach(
     (async () => {
@@ -189,6 +193,7 @@ export default definePlugin(() => {
     cancelled?: boolean;
   }) => {
     logInfo(`sync_complete received: ${data.total_games} games, cancelled=${data.cancelled ?? false}`);
+    detach(ensureEmulatorStarter());
 
     // Report the TRUE delta, not the total processed set. The library applies
     // whole platforms, so total_games is not a real delta — the exact, honest
@@ -389,6 +394,7 @@ export default definePlugin(() => {
       const prev = getDownloadState().find((d) => downloadKey(d) === key);
       updateDownload({
         ...(data.kind === "firmware" ? { kind: "firmware" as const, firmware_id: data.firmware_id as number } : {}),
+        ...(data.kind === "rom_file" ? { kind: "rom_file" as const, file_id: data.file_id as number } : {}),
         rom_id: data.rom_id ?? 0,
         rom_name: data.rom_name,
         platform_name: data.platform_name,
@@ -436,6 +442,30 @@ export default definePlugin(() => {
         });
         toaster.toast({ title: "EmuDecky RomM Manager", body: `Downloaded ${data.rom_name}` });
         globalThis.dispatchEvent(new CustomEvent("romm_data_changed", { detail: { type: "firmware" } }));
+        return;
+      }
+      // One file of an installed game (an update or DLC): the game stays installed as it was, so no shortcut or
+      // launch-options work. Mark it done, say so, and let the game page refresh its file list.
+      if (data.kind === "rom_file") {
+        const key = downloadKey(data);
+        const prev = getDownloadState().find((d) => downloadKey(d) === key);
+        updateDownload({
+          kind: "rom_file",
+          file_id: data.file_id as number,
+          rom_id: 0,
+          rom_name: data.rom_name,
+          platform_name: data.platform_name,
+          file_name: prev?.file_name ?? data.rom_name,
+          status: "completed",
+          progress: 1,
+          bytes_downloaded: prev?.bytes_downloaded ?? 0,
+          total_bytes: prev?.total_bytes ?? 0,
+          resumable: false,
+        });
+        toaster.toast({ title: "EmuDecky RomM Manager", body: `Downloaded ${data.rom_name}` });
+        globalThis.dispatchEvent(
+          new CustomEvent("romm_data_changed", { detail: { type: "rom_files", rom_id: data.parent_rom_id } }),
+        );
         return;
       }
       // An adopted ROM (files already on disk, nothing downloaded) never went

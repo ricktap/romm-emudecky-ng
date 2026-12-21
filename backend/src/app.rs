@@ -41,10 +41,12 @@ const CALLABLE_NAMES_JSON: &str = include_str!("../callables.json");
 pub const PORTED_CALLABLES: &[&str] = &[
     "get_firmware_status", "save_firmware_version", "replace_firmware_key", "download_required_firmware", "download_all_firmware",
     "get_version_list", "switch_version", "evaluate_launch", "check_local_drift", "check_core_change",
-    "remove_rom", "uninstall_all_roms", "apply_steam_input_setting", "check_for_update",
+    "remove_rom", "uninstall_all_roms", "apply_steam_input_setting", "check_for_update", "set_eden_external_content", "get_emulator_starter", "remember_emulator_starter",
+    "get_rom_files", "download_rom_files", "remove_rom_files",
     "record_session_start", "finalize_game_session", "get_all_playtime", "get_playtime_scope_notice", "reconcile_playtime",
 
     "get_cached_game_detail", "get_rom_metadata", "get_all_metadata_cache", "fetch_cover_base64", "refresh_cover_artwork",
+    "get_rom_screenshots", "get_rom_screenshot", "get_sgdb_gallery", "get_sgdb_gallery_image",
     "get_sgdb_artwork_base64", "verify_sgdb_api_key", "save_sgdb_api_key", "get_sgdb_resolution", "search_sgdb_games", "apply_sgdb_game_id",
     "get_platform_core_info", "set_game_core", "set_platform_core", "clear_game_core", "get_disc_selection", "select_disc",
     "get_rom_relaunch_options", "get_installed_relaunch_options",
@@ -188,6 +190,10 @@ pub struct Backend {
     pub adoption: Arc<InstallAdoptionService>,
     pub firmware: Arc<crate::services::firmware::FirmwareService>,
     pub saves: Arc<crate::services::saves::SaveService>,
+    /// Eden's External Content folder for Switch updates and DLC.
+    pub external_content: Arc<crate::services::external_content::ExternalContentService>,
+    /// The "Eden" entry in the Steam library.
+    pub emulator_starter: Arc<crate::services::emulator_starter::EmulatorStarterService>,
 }
 
 impl Backend {
@@ -290,6 +296,15 @@ impl Backend {
             home: env.user_home.to_string_lossy().into_owned(),
             external_roots: crate::domain::pc_install::EXTERNAL_ROOTS.iter().map(|r| (*r).to_string()).collect(),
         });
+        let emulator_starter = Arc::new(crate::services::emulator_starter::EmulatorStarterService::new(
+            Arc::new(HomeEmulatorLocator::new(&env.user_home)),
+            settings.clone(),
+            persister.clone(),
+        ));
+        let external_content = Arc::new(crate::services::external_content::ExternalContentService::new(
+            paths.clone(),
+            Arc::new(crate::adapters::eden_config::EdenConfig::new(&env.user_home)),
+        ));
         let downloads = DownloadService::new(DownloadServiceConfig {
             romm: romm_api.clone(),
             files: files.clone(),
@@ -304,6 +319,7 @@ impl Backend {
             firmware_api: romm_api.clone(),
             firmware_jobs: firmware.clone(),
             pc_install: pc_install.clone(),
+            external_content: external_content.clone(),
         });
         let active = downloads.clone();
         let emudeck_location = crate::services::emudeck_location::EmuDeckLocationService::new(
@@ -396,6 +412,11 @@ impl Backend {
         // Restore the durable download queue: keep job partials, drop orphan
         // tmp files, and auto-resume interrupted jobs in the background.
         downloads.reconcile_persisted_downloads().await;
+        // Eden loads Switch updates and DLC from the ROM folder (a change skipped while Eden runs is retried here).
+        {
+            let external_content = external_content.clone();
+            tokio::spawn(async move { external_content.ensure_switch_content().await; });
+        }
         {
             // Downloads cut off by an unreachable server pick up again once it is back.
             let downloads = downloads.clone();
@@ -432,6 +453,8 @@ impl Backend {
             adoption,
             firmware,
             saves: save_service,
+            external_content,
+            emulator_starter,
         })
     }
 
@@ -465,6 +488,8 @@ impl Backend {
         let actions=self.game_actions.clone();
         let playtime=self.playtime.clone();
         let update=self.update.clone();
+        let content=self.external_content.clone();
+        let starter=self.emulator_starter.clone();
         let firmware=self.firmware.clone();
         let sv=self.saves.clone();
         let h: Handler = match name {
@@ -522,6 +547,9 @@ impl Backend {
             "remove_rom" => bind(name,1,1,actions,|s,a|async move{Ok(s.remove(rom_id_arg(&a[0])?).await)}),
             "uninstall_all_roms" => bind(name,0,0,actions,|s,_|async move{Ok(s.uninstall_all().await.unwrap_or_else(|e|unknown_failure(&e)))}),
             "apply_steam_input_setting" => bind(name,0,0,actions,|s,_|async move{Ok(s.apply_input().await.unwrap_or_else(|e|unknown_failure(&e)))}),
+            "get_emulator_starter" => bind(name,0,0,starter,|s,_|async move{Ok(s.starter())}),
+            "remember_emulator_starter" => bind(name,1,1,starter,|s,a|async move{Ok(s.remember(a[0].as_i64().ok_or_else(||"app_id must be an integer".to_string())?).await)}),
+            "set_eden_external_content" => bind(name,0,0,content,|s,_|async move{Ok(s.ensure_switch_content_result().await)}),
             "check_for_update" => bind(name,1,1,update,|s,a|async move{Ok(s.check(crate::domain::settings::truthy(&a[0])).await)}),
             "record_session_start" => bind(name,1,1,playtime,|s,a|async move{let result=s.start(rom_id_arg(&a[0])?).await.map_err(err)?;s.schedule_flush().await;Ok(result)}),
             "finalize_game_session" => bind(name,1,1,playtime,|s,a|async move{Ok(s.finalize(rom_id_arg(&a[0])?).await)}),
@@ -533,10 +561,14 @@ impl Backend {
             "get_rom_metadata" => bind(name,1,1,game,|s,a|async move{s.metadata(rom_id_arg(&a[0])?).await.map_err(err)}),
             "get_all_metadata_cache" => bind(name,0,0,game,|s,_|async move{s.all_metadata().await.map_err(err)}),
             "fetch_cover_base64" => bind(name,1,1,covers,|s,a|async move{Ok(s.fetch(rom_id_arg(&a[0])?).await)}),
+            "get_rom_screenshots" => bind(name,1,1,covers,|s,a|async move{Ok(s.screenshots(rom_id_arg(&a[0])?).await)}),
+            "get_rom_screenshot" => bind(name,2,2,covers,|s,a|async move{Ok(s.screenshot(rom_id_arg(&a[0])?,a[1].as_i64().ok_or_else(||"index must be an integer".to_string())?).await)}),
             "refresh_cover_artwork" => bind(name,1,1,covers,|s,a|async move{Ok(s.refresh(rom_id_arg(&a[0])?).await.unwrap_or_else(|e|unknown_failure(&e)))}),
             "get_sgdb_artwork_base64" => bind(name,2,2,sgdb,|s,a|async move{Ok(s.artwork(rom_id_arg(&a[0])?,rom_id_arg(&a[1])?).await)}),
             "verify_sgdb_api_key" => bind(name,0,1,sgdb,|s,a|async move{let key=opt_str(&a,0,"api_key")?;Ok(s.verify(Some(&key)).await)}),
             "save_sgdb_api_key" => bind(name,1,1,sgdb,|s,a|async move{Ok(s.save_key(&opt_str(&a,0,"api_key")?).await.unwrap_or_else(|e|unknown_failure(&e)))}),
+            "get_sgdb_gallery" => bind(name,1,1,sgdb,|s,a|async move{Ok(s.gallery(rom_id_arg(&a[0])?).await)}),
+            "get_sgdb_gallery_image" => bind(name,2,2,sgdb,|s,a|async move{Ok(s.gallery_image(rom_id_arg(&a[0])?,a[1].as_i64().ok_or_else(||"index must be an integer".to_string())?).await)}),
             "get_sgdb_resolution" => bind(name,1,1,sgdb,|s,a|async move{Ok(s.resolution(rom_id_arg(&a[0])?).await.unwrap_or_else(|e|unknown_failure(&e)))}),
             "search_sgdb_games" => bind(name,1,1,sgdb,|s,a|async move{Ok(s.search(&req_str(&a,0,"term")?).await)}),
             "apply_sgdb_game_id" => bind(name,2,2,sgdb,|s,a|async move{Ok(s.apply(rom_id_arg(&a[0])?,rom_id_arg(&a[1])?).await.unwrap_or_else(|e|unknown_failure(&e)))}),
@@ -579,12 +611,15 @@ impl Backend {
                 match job_args(&a)? {
                     (id, JobKind::Rom) => Ok(d.start_download(id).await),
                     (id, JobKind::Firmware) => Ok(d.start_firmware_download(id).await),
+                    // A game file is queued with its game: download_rom_files.
+                    (_, JobKind::RomFile) => Ok(crate::domain::errors::failure("invalid_kind", "Use download_rom_files to download a game's files")),
                 }
             }),
             "resume_download" => bind(name, 1, 2, d, |d, a| async move {
                 match job_args(&a)? {
                     (id, JobKind::Rom) => Ok(d.resume_download(id).await),
                     (id, JobKind::Firmware) => Ok(d.resume_firmware_download(id).await),
+                    (id, JobKind::RomFile) => Ok(d.resume_rom_file_download(id).await),
                 }
             }),
             "cancel_download" => bind(name, 1, 2, d, |d, a| async move {
@@ -611,6 +646,19 @@ impl Backend {
             }),
             "accept_emudeck_storage_path" => bind(name, 0, 0, loc, |l, _| async move { Ok(l.accept().await) }),
             "get_download_queue" => bind(name, 0, 0, d, |d, _| async move { Ok(d.get_download_queue()) }),
+            "get_rom_files" => bind(name, 1, 1, d, |d, a| async move { Ok(d.get_rom_files(rom_id_arg(&a[0])?).await) }),
+            "remove_rom_files" => bind(name, 2, 2, d, |d, a| async move {
+                let rom_id = rom_id_arg(&a[0])?;
+                let ids = a[1].as_array().ok_or_else(|| "file_ids must be a list".to_string())?;
+                let ids: Vec<i64> = ids.iter().map(|v| v.as_i64().filter(|id| *id > 0).ok_or_else(|| "file_ids must be positive integers".to_string())).collect::<Result<_, _>>()?;
+                Ok(d.remove_rom_files(rom_id, &ids).await)
+            }),
+            "download_rom_files" => bind(name, 2, 2, d, |d, a| async move {
+                let rom_id = rom_id_arg(&a[0])?;
+                let ids = a[1].as_array().ok_or_else(|| "file_ids must be a list".to_string())?;
+                let ids: Vec<i64> = ids.iter().map(|v| v.as_i64().filter(|id| *id > 0).ok_or_else(|| "file_ids must be positive integers".to_string())).collect::<Result<_, _>>()?;
+                Ok(d.start_rom_file_downloads(rom_id, &ids).await)
+            }),
             "get_installed_rom" => bind(name, 1, 1, d, |d, a| async move {
                 let id = rom_id_arg(&a[0])?;
                 d.get_installed_rom(id).await.map_err(err)
@@ -809,7 +857,7 @@ fn job_args(a: &[Value]) -> Result<(i64, JobKind), String> {
     let kind = match a.get(1) {
         None | Some(Value::Null) => JobKind::Rom,
         Some(Value::String(s)) => {
-            JobKind::parse(s).ok_or_else(|| format!("kind must be \"rom\" or \"firmware\", got {s:?}"))?
+            JobKind::parse(s).ok_or_else(|| format!("kind must be \"rom\", \"firmware\" or \"rom_file\", got {s:?}"))?
         }
         Some(other) => return Err(format!("kind must be a string, got {other}")),
     };
@@ -883,7 +931,7 @@ mod tests {
     #[test]
     fn surface_matches_python_backend_size_and_includes_ported() {
         let names = callable_names();
-        assert_eq!(names.len(), 120);
+        assert_eq!(names.len(), 130);
         let mut dedup = names.clone();
         dedup.dedup();
         assert_eq!(dedup.len(), names.len());

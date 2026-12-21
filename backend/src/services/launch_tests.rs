@@ -46,6 +46,33 @@ async fn first_sync_fallback_and_unknown_rom() {
 }
 
 #[tokio::test]
+async fn updates_and_dlc_in_subfolders_are_never_launch_choices() {
+    let env = DownloadEnv::new().await;
+    let dir = env.roms().join("switch/Small Base");
+    std::fs::create_dir_all(dir.join("dlc")).unwrap();
+    std::fs::create_dir_all(dir.join("update")).unwrap();
+    std::fs::write(dir.join("base.nsp"), vec![0u8; 10]).unwrap();
+    std::fs::write(dir.join("dlc/huge.nsp"), vec![0u8; 900]).unwrap();
+    std::fs::write(dir.join("update/u.nsp"), vec![0u8; 500]).unwrap();
+    let d = dir.to_string_lossy().into_owned();
+    let install = RomInstall {
+        rom_id: 1,
+        file_path: format!("{d}/base.nsp"),
+        rom_dir: Some(d.clone()),
+        platform_slug: "switch".into(),
+        system: "switch".into(),
+        installed_at: "t".into(),
+    };
+    assert_eq!(env.launch.resolve_bake_path(&install, None).await, format!("{d}/base.nsp"));
+    // The picker offers only the base game: updates and DLC in subfolders are never launch choices.
+    let names: Vec<(String, usize)> = env.launch.enumerate_launch_files(&install).await.into_iter().map(|c| (c.filename, c.index)).collect();
+    assert_eq!(names, [("base.nsp".to_string(), 1)]);
+    // Without a candidate at the top, the largest one further down is the default.
+    std::fs::remove_file(dir.join("base.nsp")).unwrap();
+    assert_eq!(env.launch.resolve_bake_path(&install, None).await, format!("{d}/dlc/huge.nsp"));
+}
+
+#[tokio::test]
 async fn bake_path_for_folder_and_single_installs() {
     let env = DownloadEnv::new().await;
     let dir = env.roms().join("switch/G");
@@ -63,7 +90,8 @@ async fn bake_path_for_folder_and_single_installs() {
         installed_at: "t".into(),
     };
     assert_eq!(env.launch.resolve_bake_path(&folder, None).await, format!("{d}/base.xci"));
-    assert_eq!(env.launch.resolve_bake_path(&folder, Some("d.nsp")).await, format!("{d}/dlc/d.nsp"));
+    // A DLC in a subfolder is not a launch choice: a pin on it is stale.
+    assert_eq!(env.launch.resolve_bake_path(&folder, Some("d.nsp")).await, format!("{d}/base.xci"));
     assert_eq!(env.launch.resolve_bake_path(&folder, Some("gone.nsp")).await, format!("{d}/base.xci"));
     let single = RomInstall {
         rom_dir: None,

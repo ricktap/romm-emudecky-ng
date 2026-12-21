@@ -137,7 +137,11 @@ impl LaunchService {
             return Vec::new();
         };
         let files = self.files.scan_files_with_sizes(folder).await;
-        enumerate_size_ranked(&files, extensions)
+        // A game's base files sit at the top of its folder, its updates and DLC in subfolders (`update/`, `dlc/`):
+        // those are never offered as what to launch. Files further down count only when the top has none.
+        let (top, nested): (Vec<_>, Vec<_>) = files.into_iter().partition(|(p, _)| is_top_level(p, folder));
+        let ranked = enumerate_size_ranked(&top, extensions);
+        if ranked.is_empty() { enumerate_size_ranked(&nested, extensions) } else { ranked }
     }
 
     /// The programs of a PC game that could be started, the one recorded at install time first (so a re-bake never
@@ -245,6 +249,12 @@ impl LaunchService {
         let bake = self.resolve_bake_path(install, snapshot.rom.selected_disc.as_deref()).await;
         Some(json!({"app_id": app_id, "launch_options": self.launch_options_for_install(install, emulator.as_ref(), &bake)}))
     }
+}
+
+/// Whether `path` lies directly in `folder`.
+fn is_top_level(path: &str, folder: &str) -> bool {
+    let prefix = format!("{}/", folder.trim_end_matches('/'));
+    path.strip_prefix(&prefix).is_some_and(|rel| !rel.contains('/'))
 }
 
 #[cfg(test)]

@@ -126,6 +126,47 @@ export const getPcInstallDrives = callable<[], PcInstallDrives>("get_pc_install_
 export const setPcInstallDrive = callable<[string], BackendResult>("set_pc_install_drive");
 /** Prepare the Steam-side extras of a freshly installed PC game (layout file, collection name). */
 export const finishPcInstall = callable<[number], PcFinishInfo>("finish_pc_install");
+/** One file of an installed multi-file game as RomM lists it, with its state in the install folder. */
+export interface RomFileInfo {
+  file_id: number;
+  /** Path inside the game's folder, e.g. `update/Game v3.nsp`. */
+  path: string;
+  /** RomM's category: `update`, `dlc`, `game`, … */
+  category: string;
+  size: number;
+  /** `missing` (not on this device), `changed` (another size than on RomM), `present`. */
+  state: "missing" | "changed" | "present";
+  /** A download of this file is unfinished in the queue. */
+  downloading: boolean;
+  /** The game's base game file: it stays while the game is installed (uninstall removes it). */
+  base?: boolean;
+}
+export const getRomFiles = callable<
+  [number],
+  { success: boolean; rom_id?: number; files?: RomFileInfo[]; reason?: string; message?: string }
+>("get_rom_files");
+/** Queue the chosen files of an installed game, one download each; `errors` lists files that were not queued. */
+export const downloadRomFiles = callable<
+  [number, number[]],
+  {
+    success: boolean;
+    started?: number;
+    errors?: { file_id: number; reason: string; message: string }[];
+    reason?: string;
+    message: string;
+  }
+>("download_rom_files");
+/** Delete chosen files of an installed game from this device (never the base game); `errors` lists refused files. */
+export const removeRomFiles = callable<
+  [number, number[]],
+  {
+    success: boolean;
+    removed?: number;
+    errors?: { file_id: number; reason: string; message: string }[];
+    reason?: string;
+    message: string;
+  }
+>("remove_rom_files");
 export const getDownloadQueue = callable<[], { downloads: DownloadItem[] }>("get_download_queue");
 export const getInstalledRom = callable<[number], InstalledRom | null>("get_installed_rom");
 export const evaluateLaunch = callable<[number], LaunchVerdict>("evaluate_launch");
@@ -193,6 +234,18 @@ export const getArtworkBase64 = callable<[number], { base64: string | null }>("g
 // cover, read error — returns { base64: null } silently; it never re-downloads a
 // cached cover.
 export const fetchCoverBase64 = callable<[number], { base64: string | null }>("fetch_cover_base64");
+// Game page gallery: how many screenshots RomM has for a ROM (cached ones still count offline), then one image per call.
+export const getRomScreenshots = callable<[number], { success: boolean; count?: number; reason?: string; message?: string }>(
+  "get_rom_screenshots",
+);
+export const getRomScreenshot = callable<[number, number], { base64: string | null; mime?: string }>("get_rom_screenshot");
+// Game page gallery: SteamGridDB heroes and wide grids for a ROM (cached ones still count offline), one image per call.
+export const getSgdbGallery = callable<[number], { success: boolean; count?: number; reason?: string; message?: string }>(
+  "get_sgdb_gallery",
+);
+export const getSgdbGalleryImage = callable<[number, number], { base64: string | null; mime?: string }>(
+  "get_sgdb_gallery_image",
+);
 export const refreshCoverArtwork = callable<
   [number],
   { success: boolean; reason?: string; message: string; cover_path?: string }
@@ -602,3 +655,17 @@ export const savesRollbackToVersion = callable<[number, string, number], Rollbac
 // Self-update: checks GitHub for a newer release (throttled to every 6 h unless
 // force=true). Never installs — see utils/selfUpdate.ts for the Decky handoff.
 export const checkForUpdate = callable<[boolean], UpdateCheckResult>("check_for_update");
+// The "Eden" entry in the Steam library: where Eden is (`exe` null while not installed) and the shortcut made before.
+export const getEmulatorStarter = callable<
+  [],
+  { success: boolean; name: string; exe: string | null; start_dir: string | null; app_id: number | null }
+>("get_emulator_starter");
+export const rememberEmulatorStarter = callable<[number], { success: boolean; reason?: string; message?: string }>(
+  "remember_emulator_starter",
+);
+// Danger zone: put <roms>/switch into Eden's External Content folders now (the plugin also does it at startup and after
+// every Switch download), so Eden loads the update and DLC files in the game folders without installing them.
+export const setEdenExternalContent = callable<
+  [],
+  { success: boolean; outcome?: "added" | "already_present"; folder?: string; reason?: string; message: string }
+>("set_eden_external_content");
