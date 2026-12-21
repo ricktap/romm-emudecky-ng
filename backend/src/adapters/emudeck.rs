@@ -263,6 +263,40 @@ impl EmulatorLocator for HomeEmulatorLocator {
     }
 }
 
+impl crate::services::ports::ProtonLocator for HomeEmulatorLocator {
+    fn proton(&self) -> Option<(String, String)> {
+        if self.user_home.as_os_str().is_empty() {
+            return None;
+        }
+        let roots = [
+            self.user_home.join(".local/share/Steam"),
+            self.user_home.join(".steam/steam"),
+            self.user_home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+        ];
+        for root in roots.iter().filter(|r| r.is_dir()) {
+            // Valve's Proton first (Experimental is the one the games are known to work with), then any other
+            // build the user installed, newest name last.
+            let mut found: Vec<(u8, String, PathBuf)> = Vec::new();
+            for (dir, rank) in [(root.join("steamapps/common"), 1u8), (root.join("compatibilitytools.d"), 0u8)] {
+                let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+                for entry in rd.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let script = entry.path().join("proton");
+                    if name.to_ascii_lowercase().contains("proton") && is_executable_file(&script) {
+                        let rank = if name == "Proton - Experimental" { 2 } else { rank };
+                        found.push((rank, name, script));
+                    }
+                }
+            }
+            found.sort();
+            if let Some((_, _, script)) = found.pop() {
+                return Some((script.to_string_lossy().into_owned(), root.to_string_lossy().into_owned()));
+            }
+        }
+        None
+    }
+}
+
 /// The real clock.
 pub struct SystemClock;
 

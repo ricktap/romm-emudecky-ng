@@ -148,7 +148,7 @@ impl LaunchChoicesService {
         if !self.preferences.change_selected_disc(&snapshot, filename).await? { return Ok(state_changed()); }
         let (path, _) = resolve_size_ranked_path(&install.file_path, &discs, filename);
         let emulator = self.launch.active_emulator_for_row(&snapshot.rom);
-        Ok(json!({"success": true, "launch_options": self.launch.launch_options(emulator.as_ref(), &path), "selected": filename}))
+        Ok(json!({"success": true, "launch_options": self.launch.launch_options_for_install(install, emulator.as_ref(), &path), "selected": filename}))
     }
 
     pub async fn get_rom_relaunch_options(&self, rom_id: i64) -> anyhow::Result<Value> {

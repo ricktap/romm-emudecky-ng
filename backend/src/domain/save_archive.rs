@@ -15,7 +15,7 @@ pub const MAX_ENTRIES: usize = 20_000;
 pub const MAX_TOTAL_BYTES: u64 = 1 << 30;
 
 /// The first path component of every entry: the role the content has, not a machine-specific ID.
-pub const ROLES: [&str; 3] = ["zero", "user", "index"];
+pub const ROLES: [&str; 5] = ["zero", "user", "index", "renpy", "proton"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveEntry {

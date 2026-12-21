@@ -1,7 +1,12 @@
 //! All I/O: SQLite, `settings.json`, the RomM HTTP API, config files.
 
+pub mod archive_extract;
+pub mod controller_layouts;
 pub mod db;
+pub mod pc_save_files;
 pub mod persistence;
+pub mod routing_saves;
+pub mod proc_mounts;
 pub mod plugin_metadata;
 pub mod repositories;
 pub mod romm;

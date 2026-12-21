@@ -32,8 +32,11 @@ use crate::domain::errors::{failure, reason};
 use crate::domain::install_layout::resolve_download_names;
 use crate::domain::rom_file_status::{base_game_file_of, category_label, content_files, file_state, remote_files};
 use crate::domain::rom_files::{detect_launch_file, is_multi_file_download};
+use crate::domain::pc_install::{MARKER_FILE, TMP_DIR, is_pc_native, prefix_dir};
+use crate::domain::pc_launcher::{PcFile, detect, game_dir_name};
 use crate::domain::rom_install::RomInstall;
 use crate::services::launch::LaunchService;
+use crate::services::pc_install::PcInstallService;
 use crate::services::ports::{
     Clock, DownloadFiles, DownloadJobRepo, EmuDeckPaths, EventSink, IdentitySink, LibraryRepo, RommRomApi,
     SystemResolver, TransferHooks, TransferMode, TransferOutcome, TransferPhase, FirmwareFileKind, FirmwareJobs,
@@ -251,6 +254,7 @@ pub struct DownloadServiceConfig {
     pub clock: Arc<dyn Clock>,
     pub firmware_api: Arc<dyn RommFirmwareApi>,
     pub firmware_jobs: Arc<dyn FirmwareJobs>,
+    pub pc_install: Arc<PcInstallService>,
     /// Keeps Eden loading updates and DLC from the Switch ROM folder; checked after every Switch download.
     pub external_content: Arc<crate::services::external_content::ExternalContentService>,
 }
@@ -271,6 +275,7 @@ pub struct DownloadService {
     clock: Arc<dyn Clock>,
     firmware_api: Arc<dyn RommFirmwareApi>,
     firmware_jobs: Arc<dyn FirmwareJobs>,
+    pc_install: Arc<PcInstallService>,
     external_content: Arc<crate::services::external_content::ExternalContentService>,
     state: Mutex<State>,
     /// Serializes every read-modify-write of a `download_jobs` row.
@@ -329,6 +334,20 @@ struct Plan {
     extract_dir_name: String,
     /// The user chose to restart a partial of unknown origin.
     restart: bool,
+    /// Set for a PC game (ADR-0024): the archive is unpacked into a game folder instead of a ROM folder.
+    pc: Option<PcPlan>,
+}
+
+/// Where a PC game's archive is unpacked and where the game ends up.
+#[derive(Clone)]
+struct PcPlan {
+    /// `<drive>/Games/<GameDir>`.
+    game_dir: String,
+    /// `<drive>/Games/.romm-tmp/<rom_id>.d`: a fresh folder per attempt.
+    extract_dir: String,
+    /// `<drive>/Games/.romm-tmp/<rom_id>`: holds the archive.
+    work_dir: String,
+    game_name: String,
 }
 
 impl DownloadService {
@@ -347,6 +366,7 @@ impl DownloadService {
             clock: config.clock,
             firmware_api: config.firmware_api,
             firmware_jobs: config.firmware_jobs,
+            pc_install: config.pc_install,
             external_content: config.external_content,
             state: Mutex::new(State::default()),
             job_lock: AsyncMutex::new(()),
@@ -889,7 +909,12 @@ impl DownloadService {
         };
         // Nothing is written while EmuDeck's storage is missing or its settings unusable (an ejected SD card must
         // never turn into files on internal storage). A stopped job keeps its partial for when the card is back.
-        if let Some(refusal) = self.emudeck_refusal() {
+        // PC games do not live under EmuDeck (they have their own drive check below), which the synced row tells.
+        let known_pc = match self.library.rom(rom_id).await {
+            Ok(Some(row)) => is_pc_native(&self.systems.resolve_system(&row.platform_slug, None)),
+            _ => false,
+        };
+        if !known_pc && let Some(refusal) = self.emudeck_refusal() {
             release(self);
             return refusal;
         }
@@ -919,8 +944,20 @@ impl DownloadService {
         let system = self
             .systems
             .resolve_system(&platform_slug, str_of("platform_fs_slug").as_deref());
+        let pc_game = is_pc_native(&system);
         let roms_path = self.paths.roms_path();
-        let roms_dir = match safe_join_lexical(&roms_path, &[&system]) {
+        let pc_root = if pc_game {
+            match self.pc_install.resolve_root().await {
+                Ok(root) => Some(root),
+                Err(refusal) => {
+                    release(self);
+                    return refusal;
+                }
+            }
+        } else {
+            None
+        };
+        let roms_dir = match pc_root.as_ref().map_or_else(|| safe_join_lexical(&roms_path, &[&system]), |root| Ok(root.clone())) {
             Ok(dir) => dir,
             Err(e) => {
                 release(self);
@@ -951,10 +988,30 @@ impl DownloadService {
         if names.file_name_changed() {
             tracing::warn!("Sanitized fs_name from '{}' to '{}'", names.raw_file_name, names.file_name);
         }
+        let game_name = str_of("name").unwrap_or_else(|| names.file_name.clone());
+        let pc = if pc_game {
+            let game_dir = join(&roms_dir, &[&game_dir_name(&game_name, rom_id)]);
+            if self.files.exists(&game_dir).await && !self.owns_game_dir(&game_dir, rom_id).await {
+                release(self);
+                return failure(
+                    "already_exists",
+                    &format!("A folder named {} already exists in {roms_dir}", basename(&game_dir)),
+                );
+            }
+            let tmp_root = join(&roms_dir, &[TMP_DIR]);
+            Some(PcPlan {
+                game_dir,
+                extract_dir: join(&tmp_root, &[&format!("{rom_id}.d")]),
+                work_dir: join(&tmp_root, &[&rom_id.to_string()]),
+                game_name: game_name.clone(),
+            })
+        } else {
+            None
+        };
         // A game folder of a system installed file by file (Switch): only its base game file, fetched on its own
         // (no archive RomM has to pack first). Updates and DLC are chosen later (Game files). A folder without an
-        // identifiable base game file is fetched whole, as before.
-        let base = if is_multi_file_download(&rom) { base_game_file_of(&rom, &system) } else { None };
+        // identifiable base game file is fetched whole, as before. PC games are never installed this way.
+        let base = if pc.is_none() && is_multi_file_download(&rom) { base_game_file_of(&rom, &system) } else { None };
         let base_plan = match &base {
             Some(base) => {
                 let install_dir = join(&roms_dir, &[&names.extract_dir_name]);
@@ -968,14 +1025,13 @@ impl DownloadService {
             }
             None => None,
         };
-        let (file_name, file_size, target_path, is_multi) = match &base_plan {
-            Some((base, _, target)) => (base.file_name.clone(), base.size, target.clone(), false),
-            None => (
-                names.file_name.clone(),
-                rom.get("fs_size_bytes").and_then(Value::as_u64).unwrap_or(0),
-                join(&roms_dir, &[&names.file_name]),
-                is_multi_file_download(&rom),
-            ),
+        let fs_size = rom.get("fs_size_bytes").and_then(Value::as_u64).unwrap_or(0);
+        let (file_name, file_size, target_path, is_multi) = match (&base_plan, &pc) {
+            (Some((base, _, target)), _) => (base.file_name.clone(), base.size, target.clone(), false),
+            // A PC archive is one file on the server, but is unpacked like a multi-file ROM: it needs room for both
+            // copies and resumes with the archive rules (strong validator, no silent append to a changed file).
+            (None, Some(pc)) => (names.file_name.clone(), fs_size, join(&pc.work_dir, &[&names.file_name]), true),
+            (None, None) => (names.file_name.clone(), fs_size, join(&roms_dir, &[&names.file_name]), is_multi_file_download(&rom)),
         };
         let base_file = base_plan.as_ref().map(|(base, install_dir, _)| BaseFile {
             file_id: base.file_id,
@@ -991,6 +1047,9 @@ impl DownloadService {
         };
         let preflight: anyhow::Result<Option<Value>> = async {
             self.files.make_dirs(&roms_dir).await?;
+            if let Some(pc) = &pc {
+                self.files.make_dirs(&pc.work_dir).await?;
+            }
             if base_file.is_some() {
                 self.files.make_dirs(dirname(&target_path)).await?;
             }
@@ -1038,7 +1097,7 @@ impl DownloadService {
                 tmp_path,
                 is_multi,
                 position: 0,
-                total_bytes: (!is_multi).then_some(file_size),
+                total_bytes: (!is_multi || pc.is_some()).then_some(file_size),
                 parent_rom_id: None,
             })
             .await;
@@ -1057,6 +1116,7 @@ impl DownloadService {
             restart,
             key: JobKey::rom(rom_id),
             firmware: None,
+            pc,
             rom_file: None,
             base_file,
         };
@@ -1232,6 +1292,7 @@ impl DownloadService {
             has_multiple: false,
             extract_dir_name: String::new(),
             restart: false,
+            pc: None,
         };
         self.launch_transfer(plan, partial_bytes, total_bytes, required, resume);
         json!({"success": true, "message": "Download started"})
@@ -1592,6 +1653,7 @@ impl DownloadService {
             has_multiple: false,
             extract_dir_name: String::new(),
             restart: false,
+            pc: None,
         };
         self.launch_transfer(plan, partial_bytes, total_bytes, required, resume);
         json!({"success": true, "message": "Download started"})
@@ -2036,7 +2098,8 @@ impl DownloadService {
             if outcome == TransferOutcome::Downloaded {
                 return Ok(false);
             }
-            match self.files.verify_zip(tmp_path).await {
+            let verified = if plan.pc.is_some() { self.files.verify_archive(tmp_path).await } else { self.files.verify_zip(tmp_path).await };
+            match verified {
                 Ok(()) => {
                     let on_disk = self.files.file_size(tmp_path).await;
                     self.update_entry(plan.key, |e| {
@@ -2136,6 +2199,117 @@ impl DownloadService {
         self.record_install(plan, launch_file, Some(extract_dir)).await
     }
 
+    /// Whether `game_dir` holds an earlier install of `rom_id` (it carries that ROM's marker), so a retry or an
+    /// update may replace it. A folder without the marker belongs to someone else and is never touched.
+    async fn owns_game_dir(&self, game_dir: &str, rom_id: i64) -> bool {
+        let marker = join(game_dir, &[MARKER_FILE]);
+        let bytes = tokio::fs::read(&marker).await.unwrap_or_default();
+        String::from_utf8_lossy(&bytes).trim() == rom_id.to_string()
+    }
+
+    /// Unpack a finished PC archive into a fresh folder, find what to start, and only then put the game in place.
+    /// Nothing half-finished is ever left at `<GameDir>`: the archive is unpacked next to it, checked, and moved with
+    /// one rename. The archive is deleted last; a failure anywhere keeps it for the retry.
+    async fn post_download_pc(self: &Arc<Self>, plan: &Plan) -> anyhow::Result<String> {
+        let pc = plan.pc.as_ref().ok_or_else(|| anyhow::anyhow!("not a PC plan"))?;
+        let archive = format!("{}{ZIP_TMP_EXT}", plan.target_path);
+        // Always from scratch: a folder left by a crashed attempt is never trusted.
+        self.files.remove_tree(&pc.extract_dir).await?;
+        self.files.make_dirs(&pc.extract_dir).await?;
+        let result = self.unpack_pc(plan, pc, &archive).await;
+        // Whatever is left of the extraction folder is scratch (after a move only an empty shell remains).
+        if let Err(e) = self.files.remove_tree(&pc.extract_dir).await {
+            tracing::warn!("Could not remove {}: {e}", pc.extract_dir);
+        }
+        let launcher = result?;
+        if let Err(e) = self.files.remove_tree(&pc.work_dir).await {
+            tracing::warn!("Could not remove the finished archive folder {}: {e}", pc.work_dir);
+        }
+        self.record_install(plan, launcher, Some(pc.game_dir.clone())).await
+    }
+
+    async fn unpack_pc(self: &Arc<Self>, plan: &Plan, pc: &PcPlan, archive: &str) -> anyhow::Result<String> {
+        self.files
+            .extract_archive(archive, &pc.extract_dir, self.extract_hook(plan))
+            .await
+            .map_err(|e| e.context("Could not unpack the downloaded archive"))?;
+        // One top-level folder and nothing else: that folder is the game. Otherwise everything is.
+        let top = self.files.list_entries(&pc.extract_dir).await;
+        let inner = match top.as_slice() {
+            [(name, true, _)] => join(&pc.extract_dir, &[name]),
+            _ => pc.extract_dir.clone(),
+        };
+        let prefix = format!("{}/", inner.trim_end_matches('/'));
+        let scanned = self.files.scan_files_with_modes(&inner).await;
+        let files: Vec<PcFile> = scanned
+            .iter()
+            .filter_map(|(path, size, exec)| {
+                path.strip_prefix(&prefix).map(|rel| PcFile { rel: rel.to_string(), size: *size, exec: *exec })
+            })
+            .collect();
+        let detection = detect(&files, &pc.game_name);
+        let Some(launcher) = detection.best else {
+            anyhow::bail!("No program to start was found in the archive (looked for a Ren'Py .sh, a Linux binary or an .exe)");
+        };
+        if !detection.alternatives.is_empty() {
+            tracing::info!(
+                "PC game {}: starting {}, other candidates: {}",
+                pc.game_name,
+                launcher.rel,
+                detection.alternatives.iter().map(|a| a.rel.as_str()).collect::<Vec<_>>().join(", ")
+            );
+        }
+        let exec: Vec<String> = detection.make_executable.iter().map(|rel| join(&inner, &[rel])).collect();
+        self.files.mark_executable(&exec).await?;
+        let marker = join(&inner, &[MARKER_FILE]);
+        tokio::fs::write(&marker, plan.rom_id.to_string()).await?;
+        if let Some(prefix_dir) = prefix_dir(&pc.game_dir) {
+            self.files.make_dirs(&prefix_dir).await?;
+        }
+        // An earlier install of this same ROM (a retry, an update) is replaced; its Ren'Py saves come along. The old
+        // folder is only set aside until the new one is in place, so a failed move puts it back.
+        let mut set_aside = None;
+        if self.files.exists(&pc.game_dir).await {
+            if !self.owns_game_dir(&pc.game_dir, plan.rom_id).await {
+                anyhow::bail!("{} appeared while the game was downloading; not touching it", pc.game_dir);
+            }
+            let aside = format!("{}.old", pc.extract_dir.trim_end_matches(".d"));
+            self.files.remove_tree(&aside).await?;
+            self.files.rename(&pc.game_dir, &aside).await?;
+            set_aside = Some(aside);
+        }
+        if let Err(e) = self.files.rename(&inner, &pc.game_dir).await {
+            if let Some(aside) = &set_aside {
+                if let Err(restore) = self.files.rename(aside, &pc.game_dir).await {
+                    tracing::error!("Could not put the previous install back from {aside}: {restore}");
+                }
+            }
+            return Err(anyhow::Error::new(e).context("Could not move the game into place"));
+        }
+        if let Some(aside) = set_aside {
+            let old_saves = join(&aside, &["game", "saves"]);
+            if self.files.is_dir(&old_saves).await {
+                let new_game = join(&pc.game_dir, &["game"]);
+                let new_saves = join(&new_game, &["saves"]);
+                let kept = async {
+                    self.files.remove_tree(&new_saves).await?;
+                    self.files.make_dirs(&new_game).await?;
+                    self.files.rename(&old_saves, &new_saves).await
+                }
+                .await;
+                if let Err(e) = kept {
+                    // The saves stay in the set-aside folder rather than being deleted with it.
+                    tracing::error!("Could not carry the saves over; they remain in {aside}: {e}");
+                    return Ok(join(&pc.game_dir, &[&launcher.rel]));
+                }
+            }
+            if let Err(e) = self.files.remove_tree(&aside).await {
+                tracing::warn!("Could not remove the previous install {aside}: {e}");
+            }
+        }
+        Ok(join(&pc.game_dir, &[&launcher.rel]))
+    }
+
     async fn run_attempt(self: &Arc<Self>, plan: &Plan, control: &Control, resume: bool) -> Ended {
         tracing::info!(
             "Download starting: {} (rom_id={}, multi={}) -> {}",
@@ -2168,7 +2342,11 @@ impl DownloadService {
         };
         // Post-transfer work is not cancellable: it runs to completion, and a
         // stop that raced a committed install is honoured as completed.
-        let committed = if plan.has_multiple {
+        let committed = if plan.pc.is_some() {
+            let now = self.clock.now_iso();
+            self.mutate_job(plan.key, |job| job.begin_extract(&now)).await;
+            self.post_download_pc(plan).await
+        } else if plan.has_multiple {
             let now = self.clock.now_iso();
             self.mutate_job(plan.key, |job| job.begin_extract(&now)).await;
             self.post_download_multi(plan, skipped).await
@@ -2357,7 +2535,11 @@ impl DownloadService {
             Some(install) => self.launch.resolve_bake_path(install, rom.selected_disc.as_deref()).await,
             None => file_path.to_string(),
         };
-        (rom.shortcut_app_id, self.launch.launch_options(emulator.as_ref(), &bake))
+        let options = match &install {
+            Some(install) => self.launch.launch_options_for_install(install, emulator.as_ref(), &bake),
+            None => self.launch.launch_options(emulator.as_ref(), &bake),
+        };
+        (rom.shortcut_app_id, options)
     }
 
     // ── EmuDeck health ──────────────────────────────────────────────────

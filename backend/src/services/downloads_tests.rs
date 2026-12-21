@@ -867,6 +867,7 @@ async fn progress_is_throttled_but_the_final_tick_always_emits() {
         restart: false,
         key: JobKey::rom(ROM),
         firmware: None,
+        pc: None,
         rom_file: None,
         base_file: None,
     };
@@ -888,11 +889,13 @@ async fn progress_is_throttled_but_the_final_tick_always_emits() {
                 roms: String::new(),
                 bios: String::new(),
             }),
+            layouts: env.layouts.clone(),
         })),
         events: env.events.clone(),
         clock,
         firmware_api: env.romm.clone(),
         firmware_jobs: env.firmware_jobs.clone(),
+        pc_install: env.pc_install.clone(),
         external_content: Arc::new(crate::services::external_content::ExternalContentService::new(
             Arc::new(crate::services::testing::FixedPaths { roms: String::new(), bios: String::new() }),
             Arc::new(crate::services::testing::RecordingContentDirs::answering(crate::services::ports::ExternalContentOutcome::Added)),

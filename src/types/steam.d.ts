@@ -28,6 +28,16 @@ declare var SteamClient: {
     ): { unregister: () => void };
     CancelGameAction(gameActionId: number): void;
   };
+  Input: {
+    /** `controllerIndex` 15 is the Deck's built-in pad; 0 is silently ignored. The last argument must be a number. */
+    SetSelectedConfigForApp(
+      appId: number,
+      controllerIndex: number,
+      configUrl: string,
+      flag: boolean,
+      source: number,
+    ): void;
+  };
   GameSessions: {
     RegisterForAppLifetimeNotifications(
       callback: (update: { unAppID: number; nInstanceID: number; bRunning: boolean }) => void,

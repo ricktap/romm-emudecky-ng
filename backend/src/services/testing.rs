@@ -583,6 +583,18 @@ impl DownloadFiles for FakeFiles {
     async fn extract_zip(&self, a: &str, d: &str, s: &str, p: ExtractProgress) -> anyhow::Result<()> {
         self.inner.extract_zip(a, d, s, p).await
     }
+    async fn extract_archive(&self, a: &str, d: &str, p: ExtractProgress) -> anyhow::Result<()> {
+        self.inner.extract_archive(a, d, p).await
+    }
+    async fn verify_archive(&self, a: &str) -> anyhow::Result<()> {
+        self.inner.verify_archive(a).await
+    }
+    async fn scan_files_with_modes(&self, d: &str) -> Vec<(String, u64, bool)> {
+        self.inner.scan_files_with_modes(d).await
+    }
+    async fn mark_executable(&self, p: &[String]) -> std::io::Result<()> {
+        self.inner.mark_executable(p).await
+    }
     async fn copy_file(&self, src: &str, dst: &str) -> std::io::Result<()> {
         self.inner.copy_file(src, dst).await
     }
@@ -684,6 +696,14 @@ impl SystemResolver for TestSystems {
 pub struct FakeLocator {
     pub installed: Mutex<HashMap<String, String>>,
     pub missing: Mutex<HashSet<String>>,
+    /// `(proton script, steam root)` the fake machine has, if any.
+    pub proton: Mutex<Option<(String, String)>>,
+}
+
+impl crate::services::ports::ProtonLocator for FakeLocator {
+    fn proton(&self) -> Option<(String, String)> {
+        self.proton.lock().unwrap().clone()
+    }
 }
 
 impl EmulatorLocator for FakeLocator {
@@ -696,6 +716,37 @@ impl EmulatorLocator for FakeLocator {
     }
     fn is_executable(&self, path: &str) -> bool {
         !self.missing.lock().unwrap().contains(path)
+    }
+}
+
+/// Records the controller layouts asked for; `template` decides whether one can be written.
+#[derive(Default)]
+pub struct FakeLayouts {
+    pub template: Mutex<bool>,
+    pub installed: Mutex<Vec<String>>,
+    pub removed: Mutex<Vec<String>>,
+}
+
+impl crate::services::ports::ControllerLayouts for FakeLayouts {
+    fn install(&self, key: &str) -> std::io::Result<Option<String>> {
+        if !*self.template.lock().unwrap() {
+            return Ok(None);
+        }
+        self.installed.lock().unwrap().push(key.to_string());
+        Ok(Some(crate::domain::pc_controller::config_url(key)))
+    }
+    fn remove(&self, key: &str) -> std::io::Result<()> {
+        self.removed.lock().unwrap().push(key.to_string());
+        Ok(())
+    }
+}
+
+/// An empty mount table.
+pub struct NoMounts;
+
+impl crate::services::ports::MountTable for NoMounts {
+    fn read(&self) -> std::io::Result<String> {
+        Ok(String::new())
     }
 }
 
@@ -715,6 +766,9 @@ pub struct DownloadEnv {
     pub settings: SettingsStore,
     pub launch: Arc<LaunchService>,
     pub svc: Arc<DownloadService>,
+    pub pc_install: Arc<crate::services::pc_install::PcInstallService>,
+    pub kv: Arc<FakeKv>,
+    pub layouts: Arc<FakeLayouts>,
     pub adoption: Arc<InstallAdoptionService>,
     pub clock: Arc<FakeClock>,
     /// What EmuDeck's health reads as; flip it to simulate an ejected SD card.
@@ -763,13 +817,27 @@ impl DownloadEnv {
             systems: Arc::new(TestSystems),
             files: files.clone(),
             settings: settings.clone(),
+            proton: locator.clone(),
         }));
+        let layouts = Arc::new(FakeLayouts::default());
         let removal = Arc::new(RomRemovalService::new(RomRemovalServiceConfig {
             library: library.clone(),
             files: files.clone(),
             paths: paths.clone(),
+            layouts: layouts.clone(),
         }));
         let firmware_jobs = Arc::new(FakeFirmwareJobs::default());
+        let kv = Arc::new(FakeKv::default());
+        // PC games: the temp dir's `home` is the one drive on offer (the mount table is empty).
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let pc_install = crate::services::pc_install::PcInstallService::new(crate::services::pc_install::PcInstallConfig {
+            mounts: Arc::new(NoMounts),
+            kv: kv.clone(),
+            files: files.clone(),
+            home: home.to_string_lossy().into_owned(),
+            external_roots: Vec::new(),
+        });
         let content_dirs = Arc::new(RecordingContentDirs::answering(crate::services::ports::ExternalContentOutcome::Added));
         let svc = DownloadService::new(DownloadServiceConfig {
             romm: romm.clone(),
@@ -784,6 +852,7 @@ impl DownloadEnv {
             clock: clock.clone(),
             firmware_api: romm.clone(),
             firmware_jobs: firmware_jobs.clone(),
+            pc_install: pc_install.clone(),
             external_content: Arc::new(crate::services::external_content::ExternalContentService::new(
                 paths.clone(),
                 content_dirs.clone(),
@@ -815,12 +884,25 @@ impl DownloadEnv {
             settings,
             launch,
             svc,
+            pc_install,
+            kv,
+            layouts,
             adoption,
             clock,
             health,
             storage,
             content_dirs,
         }
+    }
+
+    /// The home folder PC games install under (`<home>/Games`), once chosen with [`Self::choose_pc_drive`].
+    pub fn pc_home(&self) -> PathBuf {
+        self.dir.path().join("home")
+    }
+
+    pub async fn choose_pc_drive(&self) {
+        let home = self.pc_home().to_string_lossy().into_owned();
+        assert_eq!(self.pc_install.select(&home).await["success"], true);
     }
 
     pub fn roms(&self) -> PathBuf {

@@ -353,6 +353,14 @@ pub trait DownloadFiles: Send + Sync {
         safe_root: &str,
         progress: ExtractProgress,
     ) -> anyhow::Result<()>;
+    /// Unpack a PC game archive (zip, 7z, tar and compressed tars, found by content) into `dest`.
+    async fn extract_archive(&self, archive: &str, dest: &str, progress: ExtractProgress) -> anyhow::Result<()>;
+    /// Check a finished PC archive: a zip is read to its end (every CRC), any other format must be recognisable.
+    async fn verify_archive(&self, archive: &str) -> anyhow::Result<()>;
+    /// `(path, size, executable)` of every file under `dir`, recursively.
+    async fn scan_files_with_modes(&self, dir: &str) -> Vec<(String, u64, bool)>;
+    /// Add the exec bits to each of `paths`.
+    async fn mark_executable(&self, paths: &[String]) -> std::io::Result<()>;
     /// Copy `src` to `dst` through a temporary file next to `dst`, creating `dst`'s directory.
     async fn copy_file(&self, src: &str, dst: &str) -> std::io::Result<()>;
     /// Lower-case hex SHA-1 of the regular file at `path`; `None` when it is missing or unreadable.
@@ -398,6 +406,11 @@ pub trait EmuDeckPaths: Send + Sync {
     fn storage_path(&self) -> Option<String>;
 }
 
+/// The kernel's mount table (`/proc/mounts` text), for finding the drives a PC game may go on.
+pub trait MountTable: Send + Sync {
+    fn read(&self) -> std::io::Result<String>;
+}
+
 /// RomM platform slug → ROM folder / system name.
 pub trait SystemResolver: Send + Sync {
     fn resolve_system(&self, platform_slug: &str, platform_fs_slug: Option<&str>) -> String;
@@ -409,6 +422,20 @@ pub trait EmulatorLocator: Send + Sync {
     fn installed(&self, system: &str) -> std::collections::HashMap<String, String>;
     /// Whether `path` is an executable regular file.
     fn is_executable(&self, path: &str) -> bool;
+}
+
+/// Steam Input layout files of PC game tiles.
+pub trait ControllerLayouts: Send + Sync {
+    /// Write the layout for `key`; its `usercloud://` URL, or `None` when there is no template or Steam folder.
+    fn install(&self, key: &str) -> std::io::Result<Option<String>>;
+    /// Remove the layout folder of `key` (never the template).
+    fn remove(&self, key: &str) -> std::io::Result<()>;
+}
+
+/// Where Proton and Steam are, for starting Windows PC games.
+pub trait ProtonLocator: Send + Sync {
+    /// `(proton script, Steam root)` of the best installed Proton, `None` when there is none.
+    fn proton(&self) -> Option<(String, String)>;
 }
 
 /// The persisted download queue (`download_jobs`).

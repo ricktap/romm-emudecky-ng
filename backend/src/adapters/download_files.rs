@@ -252,6 +252,47 @@ impl DownloadFiles for LocalFiles {
         tokio::task::spawn_blocking(move || extract_blocking(&archive, &dest, &safe_root, progress)).await?
     }
 
+    async fn extract_archive(&self, archive: &str, dest: &str, progress: ExtractProgress) -> anyhow::Result<()> {
+        let (archive, dest) = (PathBuf::from(archive), PathBuf::from(dest));
+        tokio::task::spawn_blocking(move || crate::adapters::archive_extract::extract(&archive, &dest, progress)).await?
+    }
+
+    async fn verify_archive(&self, archive: &str) -> anyhow::Result<()> {
+        let archive = PathBuf::from(archive);
+        tokio::task::spawn_blocking(move || crate::adapters::archive_extract::verify(&archive)).await?
+    }
+
+    async fn scan_files_with_modes(&self, dir: &str) -> Vec<(String, u64, bool)> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = dir.to_string();
+        tokio::task::spawn_blocking(move || {
+            walk_files(&dir)
+                .into_iter()
+                .map(|p| {
+                    let meta = std::fs::metadata(&p).ok();
+                    let exec = meta.as_ref().is_some_and(|m| m.permissions().mode() & 0o111 != 0);
+                    (p.to_string_lossy().into_owned(), meta.map_or(0, |m| m.len()), exec)
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    async fn mark_executable(&self, paths: &[String]) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let paths = paths.to_vec();
+        tokio::task::spawn_blocking(move || {
+            for path in paths {
+                let mode = std::fs::metadata(&path)?.permissions().mode();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode | 0o111))?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
     async fn copy_file(&self, src: &str, dst: &str) -> std::io::Result<()> {
         let (src, dst) = (src.to_string(), dst.to_string());
         tokio::task::spawn_blocking(move || {

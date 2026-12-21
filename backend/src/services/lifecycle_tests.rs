@@ -199,7 +199,7 @@ fn update_service(f:Arc<TagFeed>,t:Arc<Time>)->Arc<UpdateService>{UpdateService:
 fn actions(e:&DownloadEnv)->super::game_actions::GameActions{
     use crate::adapters::{sync_library::SqliteSyncLibrary,steam_assets::LocalSteamAssets};
     use super::{game_actions::*,rom_removal::*};
-    GameActions::new(GameActionsConfig{library:e.library.clone(),registry:Arc::new(SqliteSyncLibrary::new(e.db.clone())),assets:Arc::new(LocalSteamAssets::new(e.dir.path().join("home"),e.dir.path().join("covers"))),removal:Arc::new(RomRemovalService::new(RomRemovalServiceConfig{library:e.library.clone(),files:e.files.clone(),paths:Arc::new(FixedPaths{roms:e.roms_s(),bios:String::new()})})),downloads:e.svc.clone(),settings:e.settings.clone()})
+    GameActions::new(GameActionsConfig{library:e.library.clone(),registry:Arc::new(SqliteSyncLibrary::new(e.db.clone())),assets:Arc::new(LocalSteamAssets::new(e.dir.path().join("home"),e.dir.path().join("covers"))),removal:Arc::new(RomRemovalService::new(RomRemovalServiceConfig{library:e.library.clone(),files:e.files.clone(),paths:Arc::new(FixedPaths{roms:e.roms_s(),bios:String::new()}),layouts:e.layouts.clone()})),downloads:e.svc.clone(),settings:e.settings.clone()})
 }
 #[tokio::test]async fn uninstall_keeps_identity_children_and_shared_folder_and_reports_partial_failure(){
     let e=DownloadEnv::new().await;for id in [1,2]{e.seed_rom(id,"switch",&format!("G{id}.nsp"),Some(98+id),None).await;install(&e,id,&format!("G{id}.nsp")).await;}
